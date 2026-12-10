@@ -1,0 +1,118 @@
+# wechat-muse-bridge
+
+[English](README.md) | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+![Rust](https://img.shields.io/badge/Rust-2024-orange.svg)
+![Status](https://img.shields.io/badge/status-0.1.0-blue.svg)
+
+**把微信变成 AI 助手的远程入口。** `wechat-muse-bridge` 是一个注重安全的 Rust iLink Bot 协议桥：支持扫码绑定、长轮询收消息、消息去重、常驻守护模式，并提供清晰的外部 responder 接口，让你自己的 Agent、脚本或服务负责生成回复。它适合希望在每天都在用的微信里指挥个人助手的人：传输层只负责可靠收发，不替你编造回复。仓库还附带 Luna 原部署使用的 Python 辅助脚本，覆盖媒体处理、输入状态、健康检查、镜像和运维。
+
+**Turn WeChat into a remote entry point for your AI assistant.** `wechat-muse-bridge` is a safety-conscious Rust bridge for the iLink Bot protocol: QR binding, long-poll message receiving, deduplication, an always-on daemon, and a clean external responder interface that lets your own agent, script, or service generate replies. It is built for people who want to command a personal assistant from the chat app they already use every day, without handing reply generation to the transport layer.
+
+这是非官方社区项目，与腾讯、微信或 Meta 无关联。
+
+## 为什么做这个
+
+很多 Agent 系统能力很强，但入口不顺手。这个项目把入口做简单：在微信里发一句话，让你自己的 responder 负责思考，再把回复送回同一对话。桥接程序专注传输可靠性和安全边界，不做又一个大而全的 Bot 框架。
+
+## 功能
+
+- iLink Bot 协议扫码绑定
+- 长轮询收消息，游标持久化与消息去重
+- 常驻守护模式，消息到达后立即逐条处理
+- 通过 stdin/stdout JSON 接入外部 responder
+- 守护模式支持输入状态提示和 Markdown 过滤
+- context token 不传给 responder，降低泄露面
+- 本地状态查看与离线 dry-run 验证
+- 附带媒体、健康检查、镜像和运维 Python 辅助脚本
+
+## 架构
+
+```text
+微信 iLink  ->  Rust 监听/守护程序  ->  你的 responder 命令
+                      |                            |
+                      +---- inbox / state <--------+
+                      |
+                      +---- 回复发回微信
+```
+
+## 先试离线检查
+
+```bash
+cd rust
+cargo build --release
+./target/release/wechat-bridge-rs login --dry-run
+```
+
+预期结尾：
+
+```text
+DRY-RUN PASSED: all request shapes match protocol_zh_CN.md.
+Nothing was sent, no QR was fetched, nothing was bound.
+```
+
+## 当前状态
+
+- `rust/` 是主体实现。
+- `python-aux/` 是媒体处理、输入状态、健康检查、镜像等参考辅助脚本，不是开箱即用的完整软件包；部分脚本假设原来的 `~/workspace/wechat-bridge` 目录结构。
+- 桥接程序不会自行编造回复。守护模式下，回复来自运维者配置的外部 responder 命令。
+
+## 安全优先
+
+- 使用专用或备用微信账号。自动化可能带来账号风险。
+- 同一账号/session 只运行一个 poller。
+- 把 `state/session.json` 当作密码。不要提交 session、token、二维码、聊天记录或媒体文件。
+- 绑定真实账号前先审阅代码。
+
+## 构建
+
+```bash
+cd rust
+cargo build --release
+```
+
+生成的程序是 `target/release/wechat-bridge-rs`。
+
+## 基本命令
+
+```bash
+# 离线验证请求构造，不联网
+./target/release/wechat-bridge-rs login --dry-run
+
+# 只看本地状态，不打印 token
+WECHAT_BRIDGE_DIR="$HOME/wechat-muse-bridge-data" ./target/release/wechat-bridge-rs status
+
+# 真实扫码绑定。仅使用专用/备用账号。
+WECHAT_BRIDGE_DIR="$HOME/wechat-muse-bridge-data" ./target/release/wechat-bridge-rs login --bind
+
+# 接收消息并写入 inbox.jsonl
+WECHAT_BRIDGE_DIR="$HOME/wechat-muse-bridge-data" ./target/release/wechat-bridge-rs serve
+
+# 常驻模式，使用外部 responder 命令回复
+WECHAT_BRIDGE_DIR="$HOME/wechat-muse-bridge-data" ./target/release/wechat-bridge-rs serve --daemon --responder '/path/to/responder.sh'
+```
+
+responder 会从 stdin 收到一个 JSON 对象，包含 `message_id`、`from_user_id`、`text` 和 `received_at`；其 stdout 去除首尾空白后作为回复发送。入站 context token 不会传给 responder。
+
+## 数据目录
+
+用 `WECHAT_BRIDGE_DIR` 指定运行数据目录。运行数据可能包括 `state/session.json`、`state/seen.json`、`inbox.jsonl`、`replied.jsonl` 和 `qr.png`。请保持该目录私密，不要纳入版本控制。
+
+## 常见问题
+
+**这是官方项目吗？** 不是，这是非官方社区项目。
+
+**能用微信主号吗？** 强烈建议使用专用或备用账号。
+
+**桥接程序会自己生成回复吗？** 不会。回复由你的 responder 命令生成，桥接程序只负责传输。
+
+**能同时跑多个 poller 吗？** 不能。同一账号/session 只跑一个。
+
+## 参与贡献
+
+欢迎提交 issue 和 pull request。请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 和 [SECURITY.md](SECURITY.md)。
+
+## 许可证
+
+MIT。见 [LICENSE](LICENSE)。

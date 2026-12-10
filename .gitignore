@@ -1,0 +1,14 @@
+target/
+__pycache__/
+node_modules/
+state/
+media/
+*.jsonl
+*.log
+*.pid
+*.lock
+qr.*
+session.json
+typing-ticket.json
+.env
+.env.*

@@ -1,0 +1,118 @@
+# wechat-muse-bridge
+
+[English](README.md) | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+![Rust](https://img.shields.io/badge/Rust-2024-orange.svg)
+![Status](https://img.shields.io/badge/status-0.1.0-blue.svg)
+
+**Turn WeChat into a remote entry point for your AI assistant.** `wechat-muse-bridge` is a safety-conscious Rust bridge for the iLink Bot protocol: QR binding, long-poll message receiving, deduplication, an always-on daemon, and a clean external responder interface that lets your own agent, script, or service generate replies. It is built for people who want to command a personal assistant from the chat app they already use every day, without handing reply generation to the transport layer. Python helper scripts from the original Luna deployment are included for media handling, typing indicators, health checks, mirroring, and operations.
+
+**把微信变成 AI 助手的远程入口。** `wechat-muse-bridge` 是一个注重安全的 Rust iLink Bot 协议桥：支持扫码绑定、长轮询收消息、消息去重、常驻守护模式，并提供清晰的外部 responder 接口，让你自己的 Agent、脚本或服务负责生成回复。它适合希望在每天都在用的微信里指挥个人助手的人：传输层只负责可靠收发，不替你编造回复。仓库还附带 Luna 原部署使用的 Python 辅助脚本，覆盖媒体处理、输入状态、健康检查、镜像和运维。
+
+This is an unofficial community project. It is not affiliated with Tencent, WeChat, or Meta.
+
+## Why this exists
+
+Many agent setups are powerful but awkward to reach. This project keeps the entry point simple: send a WeChat message, let your own responder do the thinking, and receive the reply in the same conversation. The bridge focuses on transport reliability and safety boundaries instead of becoming another all-in-one bot framework.
+
+## Features
+
+- QR binding for the iLink Bot protocol
+- Long-poll receiving with cursor persistence and deduplication
+- Always-on daemon mode with immediate per-message handling
+- External responder interface over stdin/stdout JSON
+- Typing indicator and Markdown filtering in daemon mode
+- Context-token handling that avoids passing the token to the responder
+- Local status and offline dry-run validation
+- Python helper scripts for media, health checks, mirroring, and operations
+
+## Architecture
+
+```text
+WeChat iLink  ->  Rust listener/daemon  ->  your responder command
+                      |                            |
+                      +---- inbox / state <--------+
+                      |
+                      +---- reply back to WeChat
+```
+
+## Try the offline check
+
+```bash
+cd rust
+cargo build --release
+./target/release/wechat-bridge-rs login --dry-run
+```
+
+Expected ending:
+
+```text
+DRY-RUN PASSED: all request shapes match protocol_zh_CN.md.
+Nothing was sent, no QR was fetched, nothing was bound.
+```
+
+## Status
+
+- `rust/` is the main implementation.
+- `python-aux/` contains reference helper scripts for media handling, typing indicators, health checks, mirroring, and related operations. They are not a turnkey package and some assume the original `~/workspace/wechat-bridge` layout.
+- The bridge never invents reply text. In daemon mode, replies come from an external responder command configured by the operator.
+
+## Safety first
+
+- Use a dedicated or backup WeChat account. Automation may carry account risk.
+- Run only one poller for an account/session.
+- Treat `state/session.json` like a password. Never commit session files, tokens, QR codes, chat logs, or media.
+- Review the code before binding a real account.
+
+## Build
+
+```bash
+cd rust
+cargo build --release
+```
+
+The binary is `target/release/wechat-bridge-rs`.
+
+## Basic commands
+
+```bash
+# Validate request construction offline; no network call
+./target/release/wechat-bridge-rs login --dry-run
+
+# Local status only; does not print tokens
+WECHAT_BRIDGE_DIR="$HOME/wechat-muse-bridge-data" ./target/release/wechat-bridge-rs status
+
+# Real QR bind. Use only with a dedicated/backup account.
+WECHAT_BRIDGE_DIR="$HOME/wechat-muse-bridge-data" ./target/release/wechat-bridge-rs login --bind
+
+# Receive messages into inbox.jsonl
+WECHAT_BRIDGE_DIR="$HOME/wechat-muse-bridge-data" ./target/release/wechat-bridge-rs serve
+
+# Always-on mode with an external responder command
+WECHAT_BRIDGE_DIR="$HOME/wechat-muse-bridge-data" ./target/release/wechat-bridge-rs serve --daemon --responder '/path/to/responder.sh'
+```
+
+The responder receives one JSON object on stdin with `message_id`, `from_user_id`, `text`, and `received_at`. Its trimmed stdout is sent as the reply. The inbound context token is not passed to the responder.
+
+## Data directory
+
+Set `WECHAT_BRIDGE_DIR` to control where runtime files are stored. Runtime data may include `state/session.json`, `state/seen.json`, `inbox.jsonl`, `replied.jsonl`, and `qr.png`. Keep this directory private and outside version control.
+
+## FAQ
+
+**Is this official?** No. It is an unofficial community project.
+
+**Can I use my main WeChat account?** A dedicated or backup account is strongly recommended.
+
+**Does the bridge generate replies by itself?** No. Your responder command generates replies; the bridge transports messages.
+
+**Can I run multiple pollers?** No. Run one poller per account/session.
+
+## Contributing
+
+Issues and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) first.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
