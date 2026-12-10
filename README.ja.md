@@ -6,7 +6,7 @@
 ![Rust](https://img.shields.io/badge/Rust-2024-orange.svg)
 ![Status](https://img.shields.io/badge/status-0.1.0-blue.svg)
 
-**WeChat を AI アシスタント Muse のリモート入口に。** `wechat-muse-bridge` は、安全性を重視した iLink Bot プロトコル用 Rust ブリッジです。QR バインド、ロングポーリング受信、重複排除、常駐デーモン、そして自分のエージェントやスクリプト、サービスが返信を生成できる外部 responder インターフェースを備えています。毎日使うチャットアプリから個人アシスタントを操作したい人のためのプロジェクトです。元の Luna 運用で使われた Python 補助スクリプトも含まれます。
+**WeChat から Muse に指示を。新しいアプリを開かず、メッセージを送るだけで AI アシスタントが働き始めます。** `wechat-muse-bridge` は、安全性を重視した iLink Bot プロトコル用 Rust ブリッジです。QR バインド、ロングポーリング受信、重複排除、常駐デーモン、そして自分のエージェントやスクリプト、サービスが返信を生成できる外部 responder インターフェースを備えています。毎日使うチャットアプリから個人アシスタントを操作したい人のためのプロジェクトです。元の Luna 運用で使われた Python 補助スクリプトも含まれます。
 
 これは非公式のコミュニティプロジェクトであり、Tencent、WeChat、Meta とは関係ありません。
 
