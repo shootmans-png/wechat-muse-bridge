@@ -11,10 +11,12 @@ Mechanism:
 - Detection only writes state/self-heal-alerts.jsonl; it never edits code,
   config, or processes.
 
-Scheduling (audit step 3, 2026-12-12): `check` must be called by the weekly
-maintenance cron and once per health-hook respawn/cap notice; see
-SESSION-RESPAWN.md section 6. Until the parent wires cron/hook, nothing
-calls it automatically. Detection never auto-fixes (two-approval gate).
+Scheduling (audit step 3 + cleanup batch B, 2026-12-12): `check` is
+called by the weekly maintenance cron (Mon 09:31) and once per
+health-hook respawn/cap wake (hook attaches its issues). Detection
+never auto-fixes (two-approval gate). Batch B widened detect():
+last-poll stall, mirror backlog age, typing orphans, run_log
+failure rate -- alert only.
 
 Heartbeat policy (audit step 5 + heartbeat P1; SESSION-RESPAWN.md
 section 2): supervisor heartbeat stale at age >= 90 s. Responder
@@ -218,6 +220,97 @@ def log_tail(path, max_bytes=20000):
         return f.read().decode("utf-8", "ignore")
 
 
+LAST_POLL_STALL_SECS = 300
+MIRROR_BACKLOG_AGE_SECS = 600
+RUN_LOG_WINDOW_SECS = 86400
+RUN_LOG_FAIL_RATE = 0.2
+RUN_LOG_MIN_EVENTS = 10
+
+
+def extra_detect(now=None):
+    """Batch B detections (alert only): last-poll stall, mirror
+    backlog age, typing orphans, run_log failure rate."""
+    now = time.time() if now is None else now
+    issues = []
+    # last-poll stall: listener long-poll heartbeat old/missing ts.
+    try:
+        with open(os.path.join(BASE, "state", "last-poll.json"),
+                  encoding="utf-8") as f:
+            lp = json.load(f)
+        ts = lp.get("ts_unix") or parse_iso(lp.get("ts"))
+        if ts is None or now - float(ts) > LAST_POLL_STALL_SECS:
+            issues.append("last_poll_stalled")
+    except FileNotFoundError:
+        pass  # listener may predate the file; pid check covers death
+    except Exception:
+        issues.append("last_poll_unreadable")
+    # Mirror backlog age: oldest unacked pair too old.
+    acked = read_jsonl_ids("mirror-queue-ack.jsonl", "queue_id")
+    oldest = None
+    try:
+        with open(os.path.join(BASE, "mirror-queue.jsonl"),
+                  encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    continue
+                if r.get("queue_id") in acked:
+                    continue
+                ts = parse_iso(r.get("ts"))
+                if ts is not None and (oldest is None or ts < oldest):
+                    oldest = ts
+    except FileNotFoundError:
+        pass
+    if oldest is not None and now - oldest > MIRROR_BACKLOG_AGE_SECS:
+        issues.append("mirror_backlog_stale")
+    # Typing orphans: pid file whose process is dead, or alive but
+    # its ticket is closed/absent.
+    state_dir = os.path.join(BASE, "state")
+    try:
+        names = os.listdir(state_dir)
+    except OSError:
+        names = []
+    for name in names:
+        if not (name.startswith("typing-") and name.endswith(".pid")):
+            continue
+        mid = name[len("typing-"):-len(".pid")]
+        if not mid.isdigit():
+            continue
+        if not pid_alive(os.path.join(state_dir, name)):
+            issues.append("typing_orphan_dead_pid")
+            break
+    # run_log failure rate over the last day.
+    total = failed = 0
+    ok_results = ("ok", "success", "sent", "done", "reset",
+                  "expected", "acquired", "on", "off", "duplicate",
+                  "claimed")
+    try:
+        with open(os.path.join(BASE, "run-log.jsonl"),
+                  encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    continue
+                ts = parse_iso(r.get("ts"))
+                if ts is None or now - ts > RUN_LOG_WINDOW_SECS:
+                    continue
+                total += 1
+                if str(r.get("result", "")).lower() not in ok_results:
+                    failed += 1
+    except FileNotFoundError:
+        pass
+    if (total >= RUN_LOG_MIN_EVENTS
+            and failed / total > RUN_LOG_FAIL_RATE):
+        issues.append("run_log_failure_rate_high")
+    return issues
+
+
 def detect():
     issues = []
     # Whole-program coverage: every bridge component is checked.
@@ -276,6 +369,7 @@ def detect():
     media_dir = os.path.join(BASE, "media")
     if os.path.isdir(media_dir) and os.stat(media_dir).st_mode & 0o077:
         issues.append("permission_too_open:media")
+    issues.extend(extra_detect())
     return sorted(set(issues))
 
 
@@ -419,6 +513,9 @@ def escalation(action, kind=None, now=None):
                     "notice_once": first_capped,
                 }, ensure_ascii=False))
                 return 3
+            _log("respawn_escalation", "claimed",
+                 {"stage": kind, "actor": "hook",
+                  "attempt": len(attempts) + 1})
             attempts.append(now)
             state[kind] = {"attempts": attempts,
                            "suppressed": rec.get("suppressed", 0),

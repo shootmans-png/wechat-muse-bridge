@@ -174,6 +174,12 @@ for _line in _new_inbox:
     except Exception:
         pass
 # Prune pending: replied, wrong sender, older than 24h.
+# Batch C ledger split: status is first_replied (a reply went out);
+# task closure is the separate closed stage in the task registry --
+# the two are no longer conflated in one "replied" marker. Silent
+# drops (wrong sender / expired / corrupt) now log one run_log
+# message_drop event each (IDs/reason only) so weekly metrics can
+# see them; a pruned line leaves pending, so this fires once.
 _now = time.time()
 _kept = []
 for _line in lines:
@@ -181,15 +187,23 @@ for _line in lines:
         _rec = json.loads(_line)
         _msg = _rec.get("message") or {}
         if _msg.get("message_id") in replied:
-            _status[str(_msg.get("message_id"))] = "replied"
+            _status[str(_msg.get("message_id"))] = "first_replied"
             continue
         if bound and _msg.get("from_user_id") != bound:
+            _log("message_drop", "wrong_sender",
+                 {"message_id": _msg.get("message_id"),
+                  "stage": "prune", "actor": "responder_check"})
             continue
         _dt = datetime.fromisoformat(
             (_rec.get("received_at") or "").replace("Z", "+00:00"))
         if _now - _dt.timestamp() > 86400:
+            _log("message_drop", "expired_24h",
+                 {"message_id": _msg.get("message_id"),
+                  "stage": "prune", "actor": "responder_check"})
             continue
     except Exception:
+        _log("message_drop", "corrupt_line",
+             {"stage": "prune", "actor": "responder_check"})
         continue
     _kept.append(_line)
 lines = _kept
@@ -343,7 +357,7 @@ if found:
         _log("message_media", "fail",
              {"message_id": found["message_id"], "stage": "media_error",
               "actor": "responder_check"})
-    elif _prev_status not in ("read", "processing", "replied"):
+    elif _prev_status not in ("read", "processing", "replied", "first_replied"):
         _log("message_read", "ok",
              {"message_id": found["message_id"], "stage": "read",
               "actor": "responder"})
@@ -351,7 +365,7 @@ if found:
     # previously this rewrote check-state on every poll while a
     # message was pending and clobbered typing's "processing"
     # status back to "read" each time.
-    if _prev_status not in ("read", "processing", "replied"):
+    if _prev_status not in ("read", "processing", "replied", "first_replied"):
         try:
             _st2 = json.load(open(STATE_PATH, encoding="utf-8"))
             _st2.setdefault("message_status", {})[

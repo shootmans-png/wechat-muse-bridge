@@ -435,9 +435,11 @@ check("metrics false-alarm heuristic",
       m["alerts"]["in_window"] == 2
       and m["alerts"]["closed_without_fix_possible_false_alarms"] == 1,
       m["alerts"])
-check("metrics log markers",
-      m["log_failure_markers_lifetime"]["serve.log"]["Token invalid"]
-      == 1, m["log_failure_markers_lifetime"])
+check("metrics log markers windowed+undated (batch B)",
+      m["log_failure_markers"]["serve.log"]["in_window"]
+      ["Token invalid"] == 0
+      and m["log_failure_markers"]["serve.log"]
+      ["undated_lines_with_markers"] == 1, m["log_failure_markers"])
 check("metrics render has no message text",
       "reply latency" in weekly_metrics.render(m))
 r = subprocess.run(["python3", os.path.join(BASE, "weekly_metrics.py"),

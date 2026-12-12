@@ -15,6 +15,9 @@ Hard gates (the 2026-12-12 incident made structural):
 - verified requires --note saying what was checked.
 - result_ready requires <task_id>.result.json to exist (subagent/main
   executors write it; responder-own work may pass --note instead).
+- batch D rule fields: --triple-search-done <sources> and
+  --score <difficulty>,<importance> fill the ticket; closed
+  refuses while a required triple_search/score is empty.
 - typing linkage: dispatched starts typing_keepalive, typing_off
   stops it before recording; a failed stop refuses the check-in.
   --no-typing asserts typing is handled elsewhere / not applicable;
@@ -84,7 +87,8 @@ def _typing(task, action):
 
 
 def advance(task_id, stage, note=None, actor="responder",
-            no_typing=False, approval_what=None):
+            no_typing=False, approval_what=None,
+            triple_search_done=None, score=None):
     """Check in one stage. Returns (exit_code, payload_dict)."""
     if stage not in STAGES:
         return 1, {"ok": False, "error": "bad_stage", "stages": list(STAGES)}
@@ -97,13 +101,39 @@ def advance(task_id, stage, note=None, actor="responder",
         return 2, {"ok": False, "error": "already_closed",
                    "task_id": task_id}
     # --- hard gates ---
+    # Batch D: fill rule fields before gates so the closing call
+    # itself can satisfy them.
+    if triple_search_done:
+        ts_rec = dict(task.get("triple_search") or {})
+        ts_rec["done"] = True
+        ts_rec["sources"] = [x.strip() for x in
+                             str(triple_search_done).split(",")
+                             if x.strip()]
+        task["triple_search"] = ts_rec
+    if score:
+        try:
+            _d, _i = [float(x) for x in str(score).split(",")]
+        except Exception:
+            return 1, {"ok": False, "error": "bad_score",
+                       "hint": "--score difficulty,importance"}
+        sc = dict(task.get("score") or {})
+        sc["difficulty"], sc["importance"] = _d, _i
+        task["score"] = sc
     if stage == "closed":
         missing = [s for s in ("reported", "typing_off")
                    if s not in stage_at]
+        ts_rec = task.get("triple_search") or {}
+        if ts_rec.get("required") and not ts_rec.get("done"):
+            missing.append("triple_search")
+        sc = task.get("score") or {}
+        if sc.get("required") and (sc.get("difficulty") is None
+                                   or sc.get("importance") is None):
+            missing.append("score")
         if missing:
             return 2, {"ok": False, "error": "close_gate",
                        "task_id": task_id, "missing_stages": missing,
-                       "hint": "report to Bruce and stop typing first"}
+                       "hint": "report to Bruce, stop typing, fill "
+                               "required triple_search/score first"}
     if stage == "verified" and not (note or "").strip():
         return 2, {"ok": False, "error": "verified_needs_note",
                    "task_id": task_id,
@@ -171,10 +201,16 @@ def main(argv=None):
     p.add_argument("--actor", default="responder")
     p.add_argument("--no-typing", action="store_true")
     p.add_argument("--approval-what", default=None)
+    p.add_argument("--triple-search-done", default=None,
+                   help="comma-separated sources actually checked")
+    p.add_argument("--score", default=None,
+                   help="difficulty,importance")
     a = p.parse_args(argv)
     rc, payload = advance(a.task_id, a.stage, note=a.note, actor=a.actor,
                           no_typing=a.no_typing,
-                          approval_what=a.approval_what)
+                          approval_what=a.approval_what,
+                          triple_search_done=a.triple_search_done,
+                          score=a.score)
     print(json.dumps(payload, ensure_ascii=False))
     return rc
 

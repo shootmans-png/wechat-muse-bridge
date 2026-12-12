@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
-"""Archive inbox/replied records older than 30 days into archive/.
-Keeps live files small; archived records retained, never deleted.
-Run manually or monthly. Prints counts only.
+"""Archive records older than 30 days into archive/ (cleanup batch
+C expanded the set): inbox/replied, mirror-queue + ack, run-log;
+done task tickets older than 30 days move to archive/tasks/; media
+files older than 30 days move to archive/media/. Archived records
+are retained, never deleted. Run by the weekly maintenance cron.
+Prints counts only.
+
+context_token retention (batch C): tokens live in the live inbox
+only while a reply is still possible; when an inbox record is
+archived its context_token (and any nested copy) is redacted in the
+archived copy, so no token is retained past the 30-day window.
 
 Race fix (audit step 9, 2026-12-12): the listener may append to
 inbox.jsonl while archiving. The old version rewrote the live file via
@@ -20,6 +28,8 @@ re-scanning when size < offset.
 """
 import json
 import os
+import shutil
+import time
 from datetime import datetime, timezone, timedelta
 
 BASE = os.path.expanduser("~/workspace/wechat-bridge")
@@ -33,6 +43,20 @@ def _append_0600(path, lines):
         f.flush()
         os.fsync(f.fileno())
     os.chmod(path, 0o600)
+
+
+def _redact(obj):
+    if isinstance(obj, dict):
+        return {k: ("<redacted>" if "context_token" in k.lower()
+                    or k.lower() in ("token", "secret")
+                    else _redact(v)) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_redact(v) for v in obj]
+    return obj
+
+
+def _redacted_line(record):
+    return json.dumps(_redact(record), ensure_ascii=False) + "\n"
 
 
 def split(name, ts_key, base=None, cutoff=None):
@@ -57,10 +81,15 @@ def split(name, ts_key, base=None, cutoff=None):
                 continue
             try:
                 r = json.loads(line)
-                ts = r.get(ts_key) or r.get("received_at") or ""
+                ts = r.get(ts_key) or r.get("received_at") or r.get("ts") or ""
                 dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                (old if dt < cutoff else keep).append(
-                    line if line.endswith("\n") else line + "\n")
+                if dt < cutoff:
+                    old.append(_redacted_line(r) if name == "inbox.jsonl"
+                               else (line if line.endswith("\n")
+                                     else line + "\n"))
+                else:
+                    keep.append(line if line.endswith("\n")
+                                else line + "\n")
             except Exception:
                 keep.append(line if line.endswith("\n") else line + "\n")
         if not old:
@@ -92,9 +121,88 @@ def split(name, ts_key, base=None, cutoff=None):
         os.close(fd)
 
 
+def archive_tasks(base=None, cutoff=None):
+    """Move done tickets (ticket+result+progress) older than cutoff
+    to archive/tasks/. Unfinished tickets never move."""
+    base = base or BASE
+    cutoff = cutoff or (datetime.now(timezone.utc)
+                        - timedelta(days=RETENTION_DAYS))
+    tasks_dir = os.path.join(base, "tasks")
+    moved = 0
+    try:
+        names = os.listdir(tasks_dir)
+    except OSError:
+        return 0
+    dest_dir = os.path.join(base, "archive", "tasks")
+    for name in names:
+        if not name.endswith(".json") or name.endswith(".result.json"):
+            continue
+        path = os.path.join(tasks_dir, name)
+        try:
+            with open(path, encoding="utf-8") as f:
+                task = json.load(f)
+            created = datetime.fromisoformat(
+                str(task.get("created_at") or "").replace("Z", "+00:00"))
+        except Exception:
+            continue
+        if task.get("status") != "done" or created >= cutoff:
+            continue
+        os.makedirs(dest_dir, exist_ok=True)
+        os.chmod(os.path.join(base, "archive"), 0o700)
+        os.chmod(dest_dir, 0o700)
+        stem = name[:-5]
+        for suffix in (".json", ".result.json", ".progress.jsonl"):
+            src = os.path.join(tasks_dir, stem + suffix)
+            if os.path.exists(src):
+                shutil.move(src, os.path.join(dest_dir, stem + suffix))
+                os.chmod(os.path.join(dest_dir, stem + suffix), 0o600)
+        moved += 1
+    return moved
+
+
+def archive_media(base=None, max_age_days=RETENTION_DAYS, now=None):
+    """Move media files older than max_age_days to archive/media/.
+    Files only, one level; never deletes."""
+    base = base or BASE
+    now = time.time() if now is None else now
+    media_dir = os.path.join(base, "media")
+    moved = 0
+    try:
+        names = os.listdir(media_dir)
+    except OSError:
+        return 0
+    dest_dir = os.path.join(base, "archive", "media")
+    for name in names:
+        path = os.path.join(media_dir, name)
+        try:
+            if not os.path.isfile(path):
+                continue
+            if now - os.path.getmtime(path) <= max_age_days * 86400:
+                continue
+        except OSError:
+            continue
+        os.makedirs(dest_dir, exist_ok=True)
+        os.chmod(os.path.join(base, "archive"), 0o700)
+        os.chmod(dest_dir, 0o700)
+        dest = os.path.join(dest_dir, name)
+        n = 1
+        while os.path.exists(dest):
+            n += 1
+            dest = os.path.join(dest_dir, "%s.%d" % (name, n))
+        shutil.move(path, dest)
+        os.chmod(dest, 0o600)
+        moved += 1
+    return moved
+
+
 def main():
     print("archived inbox", split("inbox.jsonl", "received_at"),
-          "replied", split("replied.jsonl", "replied_at"))
+          "replied", split("replied.jsonl", "replied_at"),
+          "mirror", split("mirror-queue.jsonl", "ts"),
+          "mirror-ack", split("mirror-queue-ack.jsonl", "ts"),
+          "run-log", split("run-log.jsonl", "ts"),
+          "tasks", archive_tasks(),
+          "media", archive_media())
     return 0
 
 

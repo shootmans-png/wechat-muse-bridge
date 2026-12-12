@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/Rust-2024-orange.svg)
-![Status](https://img.shields.io/badge/status-0.3.0-blue.svg)
+![Status](https://img.shields.io/badge/status-0.3.1-blue.svg)
 
 **Command Muse from WeChat—no new app to open, just send a message and let your AI assistant get to work.** `wechat-muse-bridge` is a safety-conscious Rust bridge for the iLink Bot protocol: QR binding, long-poll message receiving, deduplication, an always-on daemon, and a clean external responder interface that lets your own agent, script, or service generate replies. It is built for people who want to command a personal assistant from the chat app they already use every day, without handing reply generation to the transport layer. Python helper scripts from the original Luna deployment are included for media handling, typing indicators, health checks, mirroring, and operations.
 
@@ -61,6 +61,7 @@ The responder answers directly and fast; heavy or long work runs in parallel sub
 - **Send IPC connection reuse**: replies go through the long-running daemon over a local socket with a reused connection instead of a fresh connection per reply, with automatic fallback (`rust/tests/e2e_send_ipc.sh`, `python-aux/tests/test_send_ipc.py`).
 - **Deep optimization**: bounded check-state, a duplicate-detection window, heartbeat throttling, and tail scans instead of full-file rescans, so long-running deployments stay fast as logs grow.
 - Removed the legacy coordinator `pending.py`; task tickets are the single queue.
+- **Cleanup group 2 (0.3.1)**: retention/rotation extended to mirror/task/media archives with context-token retention limits, a split first-replied/closed message ledger with counted silent drops, richer weekly metrics with verdict thresholds, wider `self_heal.py` checks (alert-only), a one-command change gate (`bridge_change.py`: full tests → audit → commit), daily state snapshots with restore drill (`state_snapshot.py`), ticket rule fields validated on close, and mirror delivery moved off the responder's serial path to async batch drain. New offline tests: `python-aux/tests/test_cleanup_group2.py`.
 
 See [CHANGELOG.md](CHANGELOG.md) for the release notes.
 

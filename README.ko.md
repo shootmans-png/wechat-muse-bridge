@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/Rust-2024-orange.svg)
-![Status](https://img.shields.io/badge/status-0.3.0-blue.svg)
+![Status](https://img.shields.io/badge/status-0.3.1-blue.svg)
 
 **WeChat에서 Muse에게 지시하세요. 새 앱을 열 필요 없이 메시지 하나면 AI 어시스턴트가 바로 일을 시작합니다.** `wechat-muse-bridge`는 안전을 중시한 iLink Bot 프로토콜용 Rust 브리지입니다. QR 연결, 롱폴링 수신, 중복 제거, 상주 데몬, 그리고 자신의 에이전트나 스크립트, 서비스가 답장을 생성할 수 있는 외부 responder 인터페이스를 제공합니다. 매일 사용하는 채팅 앱에서 개인 어시스턴트를 지시하고 싶은 사람을 위한 프로젝트입니다. 원래 Luna 운영에 사용된 Python 보조 스크립트도 포함되어 있습니다.
 
@@ -30,6 +30,7 @@ responder는 직접·빠르게 답장하고, 무겁거나 오래 걸리는 작�
 - **전송 IPC 연결 재사용**: 답장은 로컬 소켓으로 상주 데몬을 거치며 연결을 재사용합니다. 답장마다 새 연결을 만들지 않고 실패 시 자동 폴백합니다(`rust/tests/e2e_send_ipc.sh`, `python-aux/tests/test_send_ipc.py`).
 - **심층 최적화**: 유계 check-state, 중복 감지 윈도우, 하트비트 스로틀링, 전체 재스캔 대신 꼬리 스캔으로 로그가 커져도 속도를 유지합니다.
 - 구 코디네이터 `pending.py` 제거. 태스크 티켓이 유일한 큐입니다.
+- **정리 그룹 2(0.3.1)**: 보관/로테이션을 mirror/태스크/미디어 아카이브로 확장하고 context token 보관 기한 설정, 메시지 원장을 first_replied/closed로 분리하고 조용한 폐기를 카운트, 주간 지표에 차원과 판정 임계값 추가, `self_heal.py` 점검 확대(알림만), 한 명령 변경 게이트(`bridge_change.py`: 전체 테스트 → 감사 → commit), state 일일 스냅샷과 복구 훈련(`state_snapshot.py`), 태스크 티켓 규칙 필드와 종료 시 검증, 미러 전달을 responder 직렬 경로에서 비동기 배치 배출로 이동. 새 오프라인 테스트: `python-aux/tests/test_cleanup_group2.py`.
 
 릴리스 노트는 [CHANGELOG.md](CHANGELOG.md)를 참조하세요.
 

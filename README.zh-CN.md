@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/Rust-2024-orange.svg)
-![Status](https://img.shields.io/badge/status-0.3.0-blue.svg)
+![Status](https://img.shields.io/badge/status-0.3.1-blue.svg)
 
 **把微信变成 AI 助手MUSE的远程入口：不用打开新 App，发一句话，就能让 Muse 开始干活。** `wechat-muse-bridge` 是一个注重安全的 Rust iLink Bot 协议桥：支持扫码绑定、长轮询收消息、消息去重、常驻守护模式，并提供清晰的外部 responder 接口，让你自己的 Agent、脚本或服务负责生成回复。它适合希望在每天都在用的微信里指挥个人助手的人：传输层只负责可靠收发，不替你编造回复。仓库还附带 Luna 原部署使用的 Python 辅助脚本，覆盖媒体处理、输入状态、健康检查、镜像和运维。
 
@@ -61,6 +61,7 @@ responder 直接、快速回复；重活/长任务交给并行子 Agent，聊天
 - **发送 IPC 连接复用**：回复经本地 socket 走常驻守护进程并复用连接，不再每条回复新建连接，失败自动回退（`rust/tests/e2e_send_ipc.sh`、`python-aux/tests/test_send_ipc.py`）。
 - **深度优化**：有界 check-state、重复检测窗口、心跳节流、尾部扫描替代全文件重扫，日志越长运行越不拖慢。
 - 移除旧协调者 `pending.py`；任务票据成为唯一队列。
+- **第2组清理（0.3.1）**：保留/轮转扩展到 mirror/任务/媒体归档并给 context token 设保留期，消息账本拆分 first_replied/closed 且静默丢弃计数可见，周指标补维度与判定线，`self_heal.py` 检测加宽（只报警不自动改），一条命令变更门禁（`bridge_change.py`：全测试 → 审计 → commit），state 每日快照 + 恢复演练（`state_snapshot.py`），任务票据加规则字段并在关票时校验，镜像移出回复员串行路径改为异步批量搬运。新增离线测试：`python-aux/tests/test_cleanup_group2.py`。
 
 发布说明见 [CHANGELOG.md](CHANGELOG.md)。
 

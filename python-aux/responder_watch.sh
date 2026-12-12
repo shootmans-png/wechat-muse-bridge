@@ -30,6 +30,14 @@
 # waiting_approval un-notified or >300 s, deadline passed, or a closed
 # ticket whose typing loop is still alive (typing_orphan). Thresholds:
 # WECHAT_RESULT_UNREPORTED_SECS / WECHAT_APPROVAL_STALE_SECS.
+# Mirror async (cleanup batch E, 2026-12-12): mirroring is off the
+# serial reply path. On the pending-scan cadence, if unacked mirror
+# pairs exist and the oldest is older than
+# WECHAT_MIRROR_WAKE_SECS (default 45 s), wake once with
+# {"mirror_check": true} so the responder batch-drains
+# (mirror_queue.py next-batch/ack-batch). New messages always win:
+# this check runs only on scan ticks, the message poll runs every
+# 0.5 s, and a mirror wake never preempts a found message.
 set -u
 CHECK="$HOME/workspace/wechat-bridge/responder_check.py"
 KEEPALIVE="$HOME/workspace/wechat-bridge/tools/responder_heartbeat_keepalive.sh"
@@ -203,6 +211,47 @@ while true; do
       SCAN_OUT=$(scan_tasks) || SCAN_OUT=""
       if [ -n "$SCAN_OUT" ] && [ "$SCAN_OUT" != "NONE" ]; then
         echo "$SCAN_OUT"
+        exit 0
+      fi
+    fi
+    # Batch E mirror wake (see header): oldest unacked pair older
+    # than the threshold => batch-drain wake. Cheap: one python
+    # spawn per scan tick, only when queue file is newer than ack.
+    MIRROR_WAKE_SECS="${WECHAT_MIRROR_WAKE_SECS:-45}"
+    case "$MIRROR_WAKE_SECS" in ''|*[!0-9]*) MIRROR_WAKE_SECS=45 ;; esac
+    _mq="$HOME/workspace/wechat-bridge/mirror-queue.jsonl"
+    _ma="$HOME/workspace/wechat-bridge/mirror-queue-ack.jsonl"
+    if [ -f "$_mq" ] && { [ ! -f "$_ma" ] || [ "$_mq" -nt "$_ma" ]; }; then
+      _mirror_age=$(python3 - "$_mq" "$_ma" <<'PYEOF' 2>/dev/null || echo -1
+import json, sys, time
+from datetime import datetime
+acked = set()
+try:
+    for line in open(sys.argv[2], encoding="utf-8"):
+        if line.strip():
+            acked.add(json.loads(line).get("queue_id"))
+except Exception:
+    pass
+oldest = None
+try:
+    for line in open(sys.argv[1], encoding="utf-8"):
+        if not line.strip():
+            continue
+        r = json.loads(line)
+        if r.get("queue_id") in acked:
+            continue
+        ts = r.get("ts")
+        if ts:
+            t = datetime.fromisoformat(
+                ts.replace("Z", "+00:00")).timestamp()
+            oldest = t if oldest is None else min(oldest, t)
+except Exception:
+    pass
+print(int(time.time() - oldest) if oldest else -1)
+PYEOF
+)
+      if [ "${_mirror_age:-"-1"}" -ge "$MIRROR_WAKE_SECS" ] 2>/dev/null; then
+        echo "{\"mirror_check\": true, \"oldest_age_secs\": $_mirror_age}"
         exit 0
       fi
     fi

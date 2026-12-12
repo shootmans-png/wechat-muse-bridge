@@ -129,7 +129,8 @@ with send_lock():
     now = datetime.now(timezone.utc).isoformat()
     append_jsonl_fsync(f"{BASE}/replied.jsonl",
                        {"message_id": mid, "replied_at": now,
-                        "reply_text": reply})
+                        "reply_text": reply,
+                        "reply_kind": "first_replied"})
     # Mirror queue (Bruce 2026-12-08): code-generated verbatim pair, so
     # the agent forwards instead of hand-copying. See mirror_queue.py.
     append_jsonl_fsync(f"{BASE}/mirror-queue.jsonl",

@@ -21,6 +21,11 @@ tickets dedup by message_id (legacy behaviour); subagent tickets
 dedup by (message_id, label) so parallel sub-agents on one message
 each get a ticket, and re-submitting the same labelled dispatch
 returns the existing ticket. original_text verbatim, never rewritten.
+Batch D (2026-12-12) rule fields: --require-triple-search and/or
+--require-score mark the ticket as needing the three-source search
+record / difficulty+importance scores; task_advance fills them
+(--triple-search-done, --score D,I) and closed refuses while a
+required field is empty. Legacy/unflagged tickets are unaffected.
 Env: WECHAT_TASKS_DIR overrides tasks/ (tests).
 """
 import argparse
@@ -110,7 +115,8 @@ def atomic_write_json(path, data):
 
 def submit(message_id_raw, text, kind="text", media=None, urgent=False,
            timeout_secs=1800, reply_hint="short", received_at=None,
-           executor="main", label=None):
+           executor="main", label=None, require_triple_search=False,
+           require_score=False):
     if executor not in EXECUTORS:
         raise ValueError("bad executor: %r" % (executor,))
     message_id = _message_id_value(message_id_raw)
@@ -176,6 +182,11 @@ def submit(message_id_raw, text, kind="text", media=None, urgent=False,
                 "last_heartbeat": None,
                 "approval_what": None,
                 "approval_notified_at": None,
+                "triple_search": {
+                    "required": bool(require_triple_search),
+                    "done": None, "sources": []},
+                "score": {"required": bool(require_score),
+                          "difficulty": None, "importance": None},
             }
             atomic_write_json(os.path.join(TASKS_DIR, task_id + ".json"),
                               task)
@@ -209,6 +220,10 @@ def main(argv=None):
     s.add_argument("--executor", default="main", choices=list(EXECUTORS))
     s.add_argument("--label", default=None,
                    help="short dispatch label; subagent dedup key")
+    s.add_argument("--require-triple-search", action="store_true",
+                   help="close gate: three-source search record")
+    s.add_argument("--require-score", action="store_true",
+                   help="close gate: difficulty/importance scores")
     args = p.parse_args(argv)
     if args.cmd != "submit":
         p.print_usage(sys.stderr)
@@ -218,7 +233,9 @@ def main(argv=None):
                     timeout_secs=args.timeout_secs,
                     reply_hint=args.reply_hint,
                     received_at=args.received_at,
-                    executor=args.executor, label=args.label)
+                    executor=args.executor, label=args.label,
+                    require_triple_search=args.require_triple_search,
+                    require_score=args.require_score)
     print(json.dumps(result, ensure_ascii=False))
     return 0
 

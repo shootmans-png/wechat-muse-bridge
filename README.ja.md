@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/Rust-2024-orange.svg)
-![Status](https://img.shields.io/badge/status-0.3.0-blue.svg)
+![Status](https://img.shields.io/badge/status-0.3.1-blue.svg)
 
 **WeChat から Muse に指示を。新しいアプリを開かず、メッセージを送るだけで AI アシスタントが働き始めます。** `wechat-muse-bridge` は、安全性を重視した iLink Bot プロトコル用 Rust ブリッジです。QR バインド、ロングポーリング受信、重複排除、常駐デーモン、そして自分のエージェントやスクリプト、サービスが返信を生成できる外部 responder インターフェースを備えています。毎日使うチャットアプリから個人アシスタントを操作したい人のためのプロジェクトです。元の Luna 運用で使われた Python 補助スクリプトも含まれます。
 
@@ -30,6 +30,7 @@ responder は直接・高速に返信し、重い作業や長時間の作業は�
 - **送信 IPC の接続再利用**：返信はローカルソケット経由で常駐デーモンを通し、接続を再利用します。返信ごとの新規接続は不要で、失敗時は自動フォールバックします（`rust/tests/e2e_send_ipc.sh`、`python-aux/tests/test_send_ipc.py`）。
 - **深い最適化**：有界な check-state、重複検出ウィンドウ、ハートビートのスロットリング、全体再スキャンの代わりの末尾スキャンにより、ログが育っても高速なままです。
 - 旧コーディネーター `pending.py` を削除。タスクチケットが唯一のキューです。
+- **クリーンアップ第2組（0.3.1）**：保持/ローテーションを mirror/タスク/メディアのアーカイブへ拡張し context token に保持期限を設定、メッセージ台帳を first_replied/closed に分離して静かな破棄をカウント、週次メトリクスに次元と判定しきい値を追加、`self_heal.py` の検出を拡大（アラートのみ）、1コマンド変更ゲート（`bridge_change.py`：全テスト → 監査 → commit）、state の日次スナップショットと復旧演習（`state_snapshot.py`）、タスクチケットのルールフィールドとクローズ時検証、ミラー配送を responder の直列経路から非同期バッチ排出へ移動。新しいオフラインテスト：`python-aux/tests/test_cleanup_group2.py`。
 
 リリースノートは [CHANGELOG.md](CHANGELOG.md) を参照してください。
 

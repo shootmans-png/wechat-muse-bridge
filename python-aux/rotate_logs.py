@@ -7,8 +7,8 @@ Dry-run by default: prints what would rotate and changes nothing.
   rotate_logs.py --max-bytes N   # threshold (default 5 MiB)
   rotate_logs.py --base DIR      # bridge dir (tests)
 
-Only plain text logs rotate (serve.log, supervisor.log,
-mirror-direct.log). inbox/replied/mirror jsonl are records, not logs:
+Only plain text logs rotate (serve.log, supervisor.log;
+mirror-direct.log was archived as an orphan 2026-12-12, cleanup batch A). inbox/replied/mirror jsonl are records, not logs:
 archive_records.py owns those; this script never touches them, state/,
 media/, or tasks/.
 
@@ -26,7 +26,7 @@ import sys
 from datetime import datetime, timezone
 
 BASE = os.path.expanduser("~/workspace/wechat-bridge")
-LOG_NAMES = ("serve.log", "supervisor.log", "mirror-direct.log")
+LOG_NAMES = ("serve.log", "supervisor.log")
 DEFAULT_MAX_BYTES = 5 * 1024 * 1024
 
 

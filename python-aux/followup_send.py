@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Send a follow-up reply (long-task result) for a message_id.
 Reply text on stdin. Bound-sender gate, context_token via stdin, does
-NOT mark replied (responder_send.py already did on the progress reply).
+marks replied with reply_kind=followup (cleanup batch C ledger split:
+first_replied from responder_send.py vs followup here; first-reply
+latency still keys on the first record per message_id).
 On success appends a code-generated verbatim mirror record to
 mirror-queue.jsonl. Prints only SENT, ALREADY-SENT, or FAIL <reason>.
 No secrets printed.
@@ -81,6 +83,10 @@ with send_lock():
              "duration_ms": int((_time.time() - _T0) * 1000)})
         print("FAIL send rc=%d %s" % (res.returncode, out[:200])); sys.exit(1)
     now = datetime.now(timezone.utc).isoformat()
+    append_jsonl_fsync(f"{BASE}/replied.jsonl",
+                       {"message_id": mid, "replied_at": now,
+                        "reply_text": reply,
+                        "reply_kind": "followup"})
     append_jsonl_fsync(f"{BASE}/mirror-queue.jsonl",
                        {"queue_id": uuid.uuid4().hex, "message_id": mid,
                         "original": original_display(rec),

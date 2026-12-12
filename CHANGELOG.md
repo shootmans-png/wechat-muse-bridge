@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.1 - 2026-12-12
+
+Cleanup group 2 (batches A-E), same day as 0.3.0. Internal planning/review documents, runtime state, and operator instructions are not published; only code, tests, and these notes.
+
+- Batch A: documentation alignment and orphan-file archive (internal docs only; log rotation helper aligned).
+- Batch B: protocol version check recorded by the weekly maintenance loop; `weekly_metrics.py` gains task-stage durations, approval wait, mirror backlog age, and restart counts, with verdict thresholds (p90 first reply <= 30s, result-to-operator <= 2min) and a comparable weekly failure window; `self_heal.py` widened with last-poll stall, mirror backlog age, typing orphans, and run-log failure-rate checks (alert-only, never auto-fixes).
+- Batch C: retention/rotation extended to mirror, task, and media archives (`archive_records.py`, `rotate_logs.py`); inbox context tokens get a retention limit; message ledger split into first-replied vs closed; silently dropped non-bound/expired messages are counted in the run log and visible in weekly metrics.
+- Batch D: `bridge_change.py` one-command change gate (run full tests, write audit entry, local commit); `state_snapshot.py` daily state snapshots kept 14 days with a restore drill; task tickets carry rule fields (e.g. three-source search / scoring) validated non-empty on close where applicable (`task_submit.py`, `task_advance.py`).
+- Batch E: mirror delivery moved off the responder's serial reply path to async batch drain with batched acknowledgement (`mirror_queue.py`, `responder_watch.sh`), so mirroring no longer adds latency to replies.
+- Tests: added `python-aux/tests/test_cleanup_group2.py`; audit-fix tests updated.
+- Docs: README updated in English, Simplified Chinese, Japanese, and Korean (status badge 0.3.1).
+
 ## 0.3.0 - 2026-12-12
 
 Framework hardening and deep optimization, same day as 0.2.0.
