@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/Rust-2024-orange.svg)
-![Status](https://img.shields.io/badge/status-0.1.0-blue.svg)
+![Status](https://img.shields.io/badge/status-0.2.0-blue.svg)
 
 **把微信变成 AI 助手MUSE的远程入口：不用打开新 App，发一句话，就能让 Muse 开始干活。** `wechat-muse-bridge` 是一个注重安全的 Rust iLink Bot 协议桥：支持扫码绑定、长轮询收消息、消息去重、常驻守护模式，并提供清晰的外部 responder 接口，让你自己的 Agent、脚本或服务负责生成回复。它适合希望在每天都在用的微信里指挥个人助手的人：传输层只负责可靠收发，不替你编造回复。仓库还附带 Luna 原部署使用的 Python 辅助脚本，覆盖媒体处理、输入状态、健康检查、镜像和运维。
 
@@ -26,6 +26,10 @@
 - context token 不传给 responder，降低泄露面
 - 本地状态查看与离线 dry-run 验证
 - 附带媒体、健康检查、镜像和运维 Python 辅助脚本
+- 发送幂等：完全相同的重复回复只打印 `ALREADY-SENT`，不再发送
+- 任务票据：responder 自己做不了的工作（如浏览器任务）才转交，带轮询与一行状态汇总
+- 结构化运行日志、变更审计记录、周度指标与日志轮转，支撑自我维护
+- 可选、默认关闭的 Qwen3-ASR 语音转写辅助与 Silk 转 WAV 工具
 
 ## 架构
 
@@ -36,6 +40,23 @@
                       |
                       +---- 回复发回微信
 ```
+
+## 运行模式与本次更新（2026-12-12）
+
+responder 直接、快速回复；重活/长任务交给并行子 Agent，聊天入口永不阻塞。只有 responder 自己做不了的工作——如浏览器任务等转交事项——才走任务票据。
+
+- **任务票据**（`python-aux/task_submit.py`、`task_poll.py`、`task_status.py`）：原子写入的 JSON 票据（临时文件 + 改名，权限 0600），按消息 ID 去重，原文逐字保存。轮询报告进度、结果、等待批准、超时与心跳过期，每类事件只报一次；状态命令一行汇总未完成任务。
+- **发送幂等**：`responder_send.py` / `followup_send.py` 先查既往发送记录；完全相同的重复回复只打印 `ALREADY-SENT`、不再发送，重试不会造成重复回复。
+- **原子心跳**：心跳与状态文件经临时文件 + 改名写入，健康检查永远读不到写一半的文件。
+- **自我维护/进化闭环**——日志 → 提案 → 运维者确认 → 变更 → 测试 → 审计 → 指标：
+  - `run_log.py`：统一的追加式结构化 JSONL 运行日志；疑似凭据的键写入前自动脱敏。
+  - `audit_trail.py`：每次变更在发生时记录谁/何时/改了什么/为什么/测试结果/回滚路径。
+  - `weekly_metrics.py`：离线、只报数字的周度指标（回复延迟、结构化事件、告警、失败标记）；绝不打印消息正文、ID 或 token。
+  - `rotate_logs.py`：默认 dry-run 只出计划；对过大的纯文本日志做 copytruncate 轮转，保留原文件 inode，写入方无需重启继续记日志。inbox/replied/mirror 等记录文件不在此轮转。
+- **语音辅助**：`qwen_asr.py` 是默认关闭的阿里云 Qwen3-ASR-Flash 转写辅助——运维者未提供凭据时不联网，调用方回退到微信自带转写。`python-aux/tools/silk_to_wav.js` 把微信 Silk v3 语音解码为 WAV（默认 24 kHz）。
+- **测试**：新增离线测试覆盖任务票据、审计修复与 Qwen ASR 辅助（`python-aux/tests/test_task_tickets.py`、`test_audit_fixes.py`、`test_qwen_asr.py`）。
+
+发布说明见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 先试离线检查
 

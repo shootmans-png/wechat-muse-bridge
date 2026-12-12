@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/Rust-2024-orange.svg)
-![Status](https://img.shields.io/badge/status-0.1.0-blue.svg)
+![Status](https://img.shields.io/badge/status-0.2.0-blue.svg)
 
 **Command Muse from WeChat—no new app to open, just send a message and let your AI assistant get to work.** `wechat-muse-bridge` is a safety-conscious Rust bridge for the iLink Bot protocol: QR binding, long-poll message receiving, deduplication, an always-on daemon, and a clean external responder interface that lets your own agent, script, or service generate replies. It is built for people who want to command a personal assistant from the chat app they already use every day, without handing reply generation to the transport layer. Python helper scripts from the original Luna deployment are included for media handling, typing indicators, health checks, mirroring, and operations.
 
@@ -26,6 +26,10 @@ Many agent setups are powerful but awkward to reach. This project keeps the entr
 - Context-token handling that avoids passing the token to the responder
 - Local status and offline dry-run validation
 - Python helper scripts for media, health checks, mirroring, and operations
+- Send idempotency: an exact duplicate reply prints `ALREADY-SENT` and sends nothing
+- Task tickets for work the responder cannot do itself (e.g. browser tasks), with polling and one-line status
+- Structured run log, change audit trail, weekly metrics, and log rotation for self-maintenance
+- Optional, default-off Qwen3-ASR voice transcription helper and a Silk-to-WAV decoder
 
 ## Architecture
 
@@ -36,6 +40,23 @@ WeChat iLink  ->  Rust listener/daemon  ->  your responder command
                       |
                       +---- reply back to WeChat
 ```
+
+## Operating model and what's new (2026-12-12)
+
+The responder answers directly and fast; heavy or long work runs in parallel sub-agents so the chat entry never blocks. Only work the responder cannot do itself — browser tasks and similar handovers — goes through task tickets.
+
+- **Task tickets** (`python-aux/task_submit.py`, `task_poll.py`, `task_status.py`): atomic JSON tickets (tmp file + rename, mode 0600), deduplicated by message ID, original text copied verbatim. Polling reports progress, results, waiting-for-approval, timeouts, and stale heartbeats, each event once; status prints a one-line summary of unfinished tasks.
+- **Send idempotency**: `responder_send.py` / `followup_send.py` check prior send records; an exact duplicate prints `ALREADY-SENT` and sends nothing, so retries cannot double-reply.
+- **Atomic heartbeats**: heartbeat and state files are written via tmp file + rename, so health checks never read a half-written file.
+- **Self-maintenance loop** — log → propose → operator confirms → change → test → audit → metrics:
+  - `run_log.py`: one append-only structured JSONL run log; credential-looking keys are redacted before writing.
+  - `audit_trail.py`: every change records who / when / what / why / test result / rollback path at change time.
+  - `weekly_metrics.py`: offline, counts-only weekly numbers (reply latency, structured events, alerts, failure markers); never prints message text, IDs, or tokens.
+  - `rotate_logs.py`: dry-run by default; copytruncate rotation of oversized plain-text logs, preserving the live file's inode so writers keep logging without a restart. Record files (inbox/replied/mirror JSONL) are never rotated here.
+- **Voice helpers**: `qwen_asr.py` is a default-off Alibaba Qwen3-ASR-Flash transcription helper — with no operator-supplied credential it makes no network call and the caller falls back to WeChat's own transcription. `python-aux/tools/silk_to_wav.js` decodes WeChat Silk v3 voice files to WAV (24 kHz default).
+- **Tests**: new offline tests cover task tickets, the audit fixes, and the Qwen ASR helper (`python-aux/tests/test_task_tickets.py`, `test_audit_fixes.py`, `test_qwen_asr.py`).
+
+See [CHANGELOG.md](CHANGELOG.md) for the release notes.
 
 ## Try the offline check
 
