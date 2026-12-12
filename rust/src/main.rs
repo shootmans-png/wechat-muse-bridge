@@ -107,6 +107,24 @@ fn inbox_file() -> PathBuf {
 fn replied_file() -> PathBuf {
     base_dir().join("replied.jsonl")
 }
+/// Step 7 (audit 2026-12-12): listener progress heartbeat. Written
+/// atomically (tmp+rename, 0600) after every poll outcome so a hung
+/// long-poll or a -14 pause is detectable from the file's age/status
+/// even while the process is alive. Contains no secrets.
+fn last_poll_file() -> PathBuf {
+    state_dir().join("last-poll.json")
+}
+/// Watcher login-expiry alert mark (responder_watch.sh touches it when
+/// it fires the alert). Step 7: Rust removes it on the next healthy
+/// poll, so a later expiry alerts again without human cleanup.
+fn login_alert_mark() -> PathBuf {
+    state_dir().join("login-alerted")
+}
+/// Step 7: recent serve-start timestamps, for restart-loop throttling
+/// (see `restart_delay_secs`). No secrets.
+fn serve_starts_file() -> PathBuf {
+    state_dir().join("serve-starts.json")
+}
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -613,6 +631,113 @@ fn append_replied(message_id: &Value, reply_text: &str) -> Result<(), String> {
         fsync_dir(parent);
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Listener heartbeat, login-alert auto-clear, restart throttle (step 7)
+// ---------------------------------------------------------------------------
+
+/// Pure builder for state/last-poll.json (testable, no secrets).
+/// `status`: "ok" (healthy poll), "timeout_empty", "error",
+/// "ret_error", "stale_token_pause" (-14), "auth_failed".
+fn last_poll_json(
+    status: &str,
+    polls: usize,
+    consecutive_failures: u32,
+    paused_until_unix: Option<u64>,
+) -> String {
+    let mut rec = json!({
+        "ts": now_iso(),
+        "ts_unix": now_unix(),
+        "status": status,
+        "polls": polls,
+        "consecutive_failures": consecutive_failures,
+        "pid": std::process::id(),
+    });
+    if let Some(until) = paused_until_unix {
+        rec["paused_until_unix"] = json!(until);
+    }
+    serde_json::to_string(&rec).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Best-effort atomic heartbeat write; a failure is logged, never
+/// fatal to polling.
+fn write_last_poll(
+    status: &str,
+    polls: usize,
+    consecutive_failures: u32,
+    paused_until_unix: Option<u64>,
+) {
+    let text = last_poll_json(status, polls, consecutive_failures, paused_until_unix);
+    let result = ensure_state_dir()
+        .and_then(|()| atomic_write_0600(&last_poll_file(), text.as_bytes()));
+    if let Err(e) = result {
+        log(&format!("WARNING: cannot write last-poll heartbeat: {e}"));
+    }
+}
+
+/// Step 7: a healthy poll (getUpdates answered, ret 0/absent) proves
+/// the token works again, so clear the watcher's login-alert mark;
+/// the next expiry will alert afresh instead of being swallowed by a
+/// stale mark. Only a definitive healthy response clears it — a
+/// client timeout or an error does not.
+fn clear_login_alert_mark() {
+    let mark = login_alert_mark();
+    if mark.exists() {
+        match fs::remove_file(&mark) {
+            Ok(()) => log(
+                "healthy poll: cleared state/login-alerted (login alert re-armed for any future expiry).",
+            ),
+            Err(e) => log(&format!(
+                "WARNING: cannot clear login-alert mark: {e}"
+            )),
+        }
+    }
+}
+
+/// Supervisor restart backoff/cap (step 7). The restart loop itself
+/// lives outside this binary (supervisor agent / supervisor_watch.sh,
+/// not edited here), so the cap is enforced at serve start: starts
+/// are recorded in state/serve-starts.json, and a long-running serve
+/// that is being restarted in a tight loop (e.g. instant death on a
+/// bad token) delays its first poll instead of hammering. First
+/// `RESTART_FREE_STARTS` starts within the window are immediate;
+/// beyond that the delay doubles from 30 s, capped at 300 s. A
+/// healthy long-running listener is unaffected (its starts age out
+/// of the window). Short runs (--once / --max-polls, tests, manual
+/// checks) are exempt and not recorded.
+const RESTART_WINDOW_SECS: u64 = 600;
+const RESTART_FREE_STARTS: usize = 5;
+const RESTART_MAX_DELAY_SECS: u64 = 300;
+
+fn restart_delay_secs(recent_starts_in_window: usize) -> u64 {
+    if recent_starts_in_window <= RESTART_FREE_STARTS {
+        return 0;
+    }
+    let over = (recent_starts_in_window - RESTART_FREE_STARTS) as u32;
+    // 30, 60, 120, 240, then capped.
+    let delay = 30u64.saturating_mul(1u64 << over.saturating_sub(1).min(10));
+    delay.min(RESTART_MAX_DELAY_SECS)
+}
+
+/// Record this serve start; returns the throttle delay to apply
+/// before polling (0 = start immediately). Best-effort: unreadable
+/// state means no delay, never a blocked listener.
+fn record_serve_start_and_delay() -> u64 {
+    let now = now_unix();
+    let mut starts: Vec<u64> = fs::read_to_string(serve_starts_file())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    starts.retain(|&t| now.saturating_sub(t) < RESTART_WINDOW_SECS);
+    starts.push(now);
+    let delay = restart_delay_secs(starts.len());
+    if ensure_state_dir().is_ok()
+        && let Ok(text) = serde_json::to_string(&starts)
+    {
+        let _ = atomic_write_0600(&serve_starts_file(), text.as_bytes());
+    }
+    delay
 }
 
 // ---------------------------------------------------------------------------
@@ -1534,7 +1659,8 @@ fn validate_send_response(raw: &str) -> Result<Value, String> {
 ///
 /// `progress_key` identifies this reply across retries (the daemon
 /// passes the message's seen key `"{from}:{message_id}"`; `send`
-/// passes `None`). When set, chunks already recorded as sent in
+/// passes the Python senders' `--progress-key`, step 6). When set,
+/// chunks already recorded as sent in
 /// `state/send_progress.json` are skipped, so a retry never resends
 /// a chunk the server already accepted (H4). The record is cleared
 /// on full success. Chunking is deterministic, so skipping is
@@ -1990,6 +2116,31 @@ fn acquire_serve_lock() -> Result<File, String> {
     Ok(f)
 }
 
+/// Append one record to inbox.jsonl and fsync it (H3: before the
+/// cursor/seen commit below — if the line were only in the page cache
+/// when the VM is replaced, the message would be lost while the
+/// cursor had moved past it). Step 6: the caller inserts into `seen`
+/// and advances the cursor ONLY when this returns Ok; on Err the
+/// message is neither deduped nor cursor-skipped, so the next poll
+/// re-delivers it instead of losing it permanently. (If the write
+/// landed but fsync failed, re-delivery may duplicate the inbox line;
+/// at-least-once + send idempotency beats silent loss.)
+fn append_inbox_record(record: &Value) -> Result<(), String> {
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(inbox_file())
+        .map_err(|e| format!("cannot append inbox: {e}"))?;
+    writeln!(f, "{}", serde_json::to_string(record).unwrap())
+        .map_err(|e| format!("cannot append inbox: {e}"))?;
+    f.sync_all()
+        .map_err(|e| format!("cannot fsync inbox: {e}"))?;
+    if let Some(parent) = inbox_file().parent() {
+        fsync_dir(parent);
+    }
+    Ok(())
+}
+
 fn cmd_serve(args: &ServeArgs) -> i32 {
     let mut session = match load_session() {
         Ok(Some(s)) => s,
@@ -2040,6 +2191,25 @@ fn cmd_serve(args: &ServeArgs) -> i32 {
         }
     }
 
+    // Step 7: restart-loop throttle (long-running serve only). The
+    // supervisor may restart a dying listener; if starts come too
+    // fast, delay polling with capped exponential backoff instead of
+    // a tight restart loop. See restart_delay_secs.
+    if !args.once && args.max_polls == 0 {
+        let delay = record_serve_start_and_delay();
+        if delay > 0 {
+            log(&format!(
+                "ALERT restart throttle: many serve starts in the last {}s — delaying first poll by {delay}s (cap {}s). Check login/token if this repeats.",
+                RESTART_WINDOW_SECS, RESTART_MAX_DELAY_SECS
+            ));
+            write_last_poll("restart_throttled", 0, 0, Some(now_unix() + delay));
+            sleep_interruptible(&stop, Duration::from_secs(delay));
+            if stop.load(Ordering::SeqCst) {
+                log("serve stopped during restart-throttle delay.");
+                return 0;
+            }
+        }
+    }
     notify(&client, &session, true);
     log(&format!(
         "serve started: long-polling getUpdates (once={}, max_polls={}, daemon={})",
@@ -2076,6 +2246,7 @@ fn cmd_serve(args: &ServeArgs) -> i32 {
                 ));
                 polls += 1;
                 failures = 0;
+                write_last_poll("timeout_empty", polls, 0, None);
                 if args.once {
                     break;
                 }
@@ -2087,6 +2258,7 @@ fn cmd_serve(args: &ServeArgs) -> i32 {
                 log(&format!(
                     "ERROR: getUpdates rejected the session (HTTP {code}: {e}). Token invalid — stop here and re-run login to bind again."
                 ));
+                write_last_poll("auth_failed", polls + 1, failures + 1, None);
                 exit_code = 1;
                 break;
             }
@@ -2096,6 +2268,7 @@ fn cmd_serve(args: &ServeArgs) -> i32 {
                 log(&format!(
                     "getUpdates error ({e}); backoff {wait}s (failure {failures})"
                 ));
+                write_last_poll("error", polls + 1, failures, None);
                 sleep_interruptible(&stop, Duration::from_secs(wait));
                 polls += 1;
                 if daemon && failures >= MAX_CONSECUTIVE_FAILURES_DAEMON {
@@ -2120,8 +2293,20 @@ fn cmd_serve(args: &ServeArgs) -> i32 {
             // `STALE_TOKEN_ERRCODE`). Only the long-poll pauses for
             // 1 hour; outbound sends are unaffected by the pause
             // (nothing is polled during it, so no sends are attempted).
+            // Step 7: the log line MUST contain "Token invalid" so the
+            // watcher/self_heal login alert fires (previously -14 was
+            // silent: listener alive, heartbeats fresh, no messages
+            // for an hour, nobody alerted). The heartbeat records the
+            // pause end; the login-alert mark auto-clears on the
+            // first healthy poll after the pause.
             log(
-                "ret/errcode -14: token stale — pausing long-poll for 1 hour per protocol (sends are unaffected by the pause).",
+                "ALERT Token invalid (ret/errcode -14: token stale) — pausing long-poll for 1 hour per protocol; messages will not arrive during the pause. Re-run login to bind again if this persists.",
+            );
+            write_last_poll(
+                "stale_token_pause",
+                polls,
+                failures,
+                Some(now_unix() + PAUSE_SECONDS),
             );
             if args.once {
                 break;
@@ -2138,6 +2323,7 @@ fn cmd_serve(args: &ServeArgs) -> i32 {
                 "getUpdates ret={r} errcode={errcode:?} errmsg={:?}; backoff {wait}s",
                 resp.get("errmsg")
             ));
+            write_last_poll("ret_error", polls, failures, None);
             sleep_interruptible(&stop, Duration::from_secs(wait));
             if daemon && failures >= MAX_CONSECUTIVE_FAILURES_DAEMON {
                 log(
@@ -2151,6 +2337,10 @@ fn cmd_serve(args: &ServeArgs) -> i32 {
             }
             continue;
         }
+        // Step 7: healthy poll (ret 0/absent). Heartbeat + re-arm the
+        // login alert by clearing its mark.
+        clear_login_alert_mark();
+        write_last_poll("ok", polls, 0, None);
         let new_buf = resp
             .get("get_updates_buf")
             .and_then(|v| v.as_str())
@@ -2161,6 +2351,9 @@ fn cmd_serve(args: &ServeArgs) -> i32 {
             timeout_ms = ms;
         }
         let mut new_msgs = 0;
+        // Step 6: set when any inbox append in this poll fails; the
+        // cursor then does NOT advance, so the server re-delivers.
+        let mut inbox_append_failed = false;
         if let Some(msgs) = resp.get("msgs").and_then(|v| v.as_array()) {
             for msg in msgs {
                 let from = msg
@@ -2172,7 +2365,6 @@ fn cmd_serve(args: &ServeArgs) -> i32 {
                 if seen.contains_key(&key) {
                     continue;
                 }
-                seen.insert(key.clone(), now_unix());
                 let text = extract_text(msg);
                 let received_at = now_iso();
                 let record = json!({
@@ -2182,36 +2374,18 @@ fn cmd_serve(args: &ServeArgs) -> i32 {
                     "text": text,
                     "item_types": msg.get("item_list").and_then(|v| v.as_array()).map(|arr| arr.iter().map(|it| it.get("type").cloned().unwrap_or(Value::Null)).collect::<Vec<_>>()).unwrap_or_default(),
                 });
-                {
-                    let mut f = match OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(inbox_file())
-                    {
-                        Ok(f) => f,
-                        Err(e) => {
-                            log(&format!("ERROR: cannot append inbox: {e}"));
-                            continue;
-                        }
-                    };
-                    if let Err(e) = writeln!(f, "{}", serde_json::to_string(&record).unwrap()) {
-                        log(&format!("ERROR: cannot append inbox: {e}"));
-                        continue;
-                    }
-                    // H3: fsync the record (and best-effort the
-                    // directory) BEFORE save_session/save_seen below.
-                    // The cursor and seen set are fsynced atomically;
-                    // if the inbox line were still only in the page
-                    // cache when the VM is replaced, the message
-                    // would be lost forever while the cursor had
-                    // already moved past it.
-                    if let Err(e) = f.sync_all() {
-                        log(&format!("WARNING: cannot fsync inbox: {e}"));
-                    }
-                    if let Some(parent) = inbox_file().parent() {
-                        fsync_dir(parent);
-                    }
+                // Step 6: seen-insert ONLY after the inbox append
+                // succeeds. Previously the insert happened first, so
+                // a failed append still deduped the message and the
+                // cursor moved past it — permanently lost.
+                if let Err(e) = append_inbox_record(&record) {
+                    log(&format!(
+                        "ERROR: {e} — message NOT marked seen and cursor will not advance; it will be re-delivered on the next poll."
+                    ));
+                    inbox_append_failed = true;
+                    continue;
                 }
+                seen.insert(key.clone(), now_unix());
                 new_msgs += 1;
                 // Daemon mode: reply in this same loop, immediately.
                 if daemon {
@@ -2311,11 +2485,13 @@ fn cmd_serve(args: &ServeArgs) -> i32 {
         // only after the messages in this poll have been processed
         // (inbox write + daemon reply attempt above). A crash
         // mid-poll therefore re-delivers on restart (at-least-once);
-        // the seen set dedupes.
-        if !new_buf.is_empty() {
+        // the seen set dedupes. Step 6: if any inbox append failed,
+        // the cursor stays put so the failed message is re-delivered
+        // (already-appended ones dedupe via seen).
+        if !new_buf.is_empty() && !inbox_append_failed {
             session.get_updates_buf = new_buf.to_string();
         }
-        if new_msgs > 0 || !new_buf.is_empty() {
+        if new_msgs > 0 || (!new_buf.is_empty() && !inbox_append_failed) {
             if let Err(e) = save_session(&mut session) {
                 log(&format!("WARNING: cannot save session: {e}"));
             }
@@ -2415,13 +2591,21 @@ fn cmd_send(args: &SendArgs) -> i32 {
         );
     }
     let client = http_client();
+    // Step 6: Python senders pass a deterministic --progress-key so a
+    // retry of a >4000-char reply resumes chunking (H4) instead of
+    // resending accepted chunks. Empty means no key.
+    let progress_key = args
+        .progress_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     match do_send(
         &client,
         &session,
         &args.to,
         &args.text,
         context_token.as_deref(),
-        None,
+        progress_key,
     ) {
         Ok(resp) => {
             let ret = resp.get("ret").and_then(|v| v.as_i64());
@@ -2534,6 +2718,13 @@ struct SendArgs {
     /// Conflicts with --context-token.
     #[arg(long, conflicts_with = "context_token")]
     context_token_stdin: bool,
+    /// Chunk-resume key for this reply (step 6): retries with the
+    /// same key skip chunks already accepted by the server
+    /// (state/send_progress.json). The Python senders derive it
+    /// deterministically from message_id + reply-text hash; it
+    /// contains no secret.
+    #[arg(long)]
+    progress_key: Option<String>,
 }
 
 fn main() {
@@ -2790,6 +2981,41 @@ mod tests {
             assert!((1..=3).contains(&w1), "w1={w1}");
             let w3 = backoff_secs(3);
             assert!((22..=38).contains(&w3), "w3={w3}");
+        }
+    }
+
+    #[test]
+    fn restart_throttle_delay() {
+        // Step 7: first RESTART_FREE_STARTS starts in the window are
+        // immediate; beyond that capped exponential backoff.
+        assert_eq!(restart_delay_secs(1), 0);
+        assert_eq!(restart_delay_secs(RESTART_FREE_STARTS), 0);
+        assert_eq!(restart_delay_secs(RESTART_FREE_STARTS + 1), 30);
+        assert_eq!(restart_delay_secs(RESTART_FREE_STARTS + 2), 60);
+        assert_eq!(restart_delay_secs(RESTART_FREE_STARTS + 3), 120);
+        assert_eq!(restart_delay_secs(RESTART_FREE_STARTS + 4), 240);
+        assert_eq!(
+            restart_delay_secs(RESTART_FREE_STARTS + 5),
+            RESTART_MAX_DELAY_SECS
+        );
+        assert_eq!(restart_delay_secs(10_000), RESTART_MAX_DELAY_SECS);
+    }
+
+    #[test]
+    fn last_poll_heartbeat_shape() {
+        // Step 7: heartbeat carries status/timing only, no secrets.
+        let v: Value =
+            serde_json::from_str(&last_poll_json("stale_token_pause", 7, 0, Some(12345)))
+                .unwrap();
+        assert_eq!(v["status"], "stale_token_pause");
+        assert_eq!(v["polls"], 7);
+        assert_eq!(v["paused_until_unix"], 12345);
+        assert!(v["ts_unix"].as_u64().unwrap() > 0);
+        let ok: Value = serde_json::from_str(&last_poll_json("ok", 1, 0, None)).unwrap();
+        assert_eq!(ok["status"], "ok");
+        assert!(ok.get("paused_until_unix").is_none());
+        for banned in ["bot_token", "context_token", "token"] {
+            assert!(v.get(banned).is_none(), "heartbeat must not carry {banned}");
         }
     }
 

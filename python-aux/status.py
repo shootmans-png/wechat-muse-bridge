@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
-"""One-line bridge health status (the operator 2026-12-08). No secrets printed."""
+"""One-line bridge health status (the operator 2026-12-08). No secrets printed.
+
+待办 counts unfinished tasks/ tickets (queued/running/waiting_approval),
+not the archived legacy state/pending-delegations.jsonl (audit step 3).
+Stale tickets (deadline passed by >3600 s, or created >86400 s ago) and
+corrupt ticket files are shown explicitly; tickets are never deleted here.
+Supervisor heartbeat stale threshold is the unified 90 s
+(SESSION-RESPAWN.md section 2)."""
 import json, os, time
+from datetime import datetime
 BASE = os.path.expanduser("~/workspace/wechat-bridge")
 def count(name):
     try:
@@ -18,6 +26,14 @@ def hb_age(path):
         return int(time.time() - json.load(open(path)).get("ts", 0))
     except Exception:
         return None
+def parse_iso(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(
+            str(value).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
 listener = pid_alive(f"{BASE}/serve.pid")
 inbox = count("inbox.jsonl")
 _replied_ids = set()
@@ -27,11 +43,29 @@ try:
 except FileNotFoundError:
     pass
 replied = min(len(_replied_ids), inbox)
-pending = 0
+pending = stale = corrupt = 0
+_now = time.time()
 try:
-    pending = sum(1 for l in open(f"{BASE}/state/pending-delegations.jsonl") if l.strip())
-except FileNotFoundError:
-    pass
+    _names = os.listdir(f"{BASE}/tasks")
+except OSError:
+    _names = []
+for _name in _names:
+    if not _name.endswith(".json") or _name.endswith(".result.json"):
+        continue
+    try:
+        with open(f"{BASE}/tasks/{_name}", encoding="utf-8") as f:
+            _task = json.load(f)
+    except Exception:
+        corrupt += 1
+        continue
+    if _task.get("status") not in ("queued", "running", "waiting_approval"):
+        continue
+    pending += 1
+    _deadline = parse_iso(_task.get("deadline_at"))
+    _created = parse_iso(_task.get("created_at"))
+    if ((_deadline is not None and _now > _deadline + 3600)
+            or (_created is not None and _now - _created > 86400)):
+        stale += 1
 acked = set()
 try:
     for l in open(f"{BASE}/mirror-queue-ack.jsonl"):
@@ -46,6 +80,11 @@ try:
 except FileNotFoundError:
     pass
 sup = hb_age(os.path.expanduser("~/hooks/state/wechat-clawbot-supervisor-heartbeat.json"))
-print("连接：%s；消息 %d/%d 已回；待办 %d；待镜像 %d；监督心跳 %s" % (
+_pending_text = "%d" % pending
+if stale:
+    _pending_text += "（过期 %d）" % stale
+if corrupt:
+    _pending_text += "（损坏票据 %d）" % corrupt
+print("连接：%s；消息 %d/%d 已回；待办 %s；待镜像 %d；监督心跳 %s" % (
     "监听运行中" if listener else "监听未运行", replied, inbox,
-    pending, unmirrored, ("正常" if sup is not None and sup < 60 else "异常")))
+    _pending_text, unmirrored, ("正常" if sup is not None and sup < 90 else "异常")))

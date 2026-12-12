@@ -10,6 +10,8 @@ Acked ids go to mirror-queue-ack.jsonl; each pair is offered once.
 """
 import json, os, sys
 BASE = os.path.expanduser("~/workspace/wechat-bridge")
+sys.path.insert(0, BASE)
+from bridge_common import append_jsonl_fsync
 QUEUE = f"{BASE}/mirror-queue.jsonl"
 ACK = f"{BASE}/mirror-queue-ack.jsonl"
 
@@ -38,9 +40,9 @@ def main():
                 return
         print("NONE")
     elif cmd == "ack" and len(sys.argv) > 2:
-        with open(ACK, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"queue_id": sys.argv[2]}, ensure_ascii=False) + "\n")
-        os.chmod(ACK, 0o600)
+        # Step 6: fsynced append, so a crash cannot lose the ack and
+        # re-offer an already-mirrored pair.
+        append_jsonl_fsync(ACK, {"queue_id": sys.argv[2]})
         print("ACKED")
     else:
         print("FAIL usage"); sys.exit(1)

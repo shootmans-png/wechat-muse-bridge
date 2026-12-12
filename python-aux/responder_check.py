@@ -20,6 +20,10 @@ Message kinds (from item_list types):
 Media download is done here (once per new media message) via
 media_download.py; it takes ~1-3 s and only runs when a media message
 is waiting, so the 2 s poll cadence is unaffected otherwise.
+
+Heartbeat (audit step 5, 2026-12-12): written atomically (tmp+rename,
+0600) on every check; readers treat age >= 90 s as stale
+(SESSION-RESPAWN.md section 2).
 """
 import json
 import os
@@ -31,8 +35,12 @@ BASE = os.path.expanduser("~/workspace/wechat-bridge")
 HB = os.path.expanduser("~/hooks/state/wechat-clawbot-responder-heartbeat.json")
 
 os.makedirs(os.path.dirname(HB), exist_ok=True)
-with open(HB, "w", encoding="utf-8") as f:
+_hb_tmp = "%s.tmp.%d" % (HB, os.getpid())
+_hb_fd = os.open(_hb_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(_hb_fd, "w", encoding="utf-8") as f:
     json.dump({"ts": int(time.time())}, f)
+os.replace(_hb_tmp, HB)
+os.chmod(HB, 0o600)
 
 # Bound sender id (H1): from state/session.json; fall back to the known id
 # prefix if the session file cannot be read.
@@ -112,7 +120,7 @@ for _line in lines:
 lines = _kept
 try:
     os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
-    _tmp = STATE_PATH + ".tmp"
+    _tmp = "%s.tmp.%d" % (STATE_PATH, os.getpid())
     fd = os.open(_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump({"inbox_offset": _in_off, "replied_offset": _rep_off,
@@ -229,7 +237,7 @@ if found:
     try:
         _st2 = json.load(open(STATE_PATH, encoding="utf-8"))
         _st2.setdefault("message_status", {})[str(found["message_id"])] = "read"
-        _tmp = STATE_PATH + ".tmp"
+        _tmp = "%s.tmp.%d" % (STATE_PATH, os.getpid())
         fd = os.open(_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(_st2, f)
