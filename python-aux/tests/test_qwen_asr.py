@@ -52,12 +52,10 @@ _, _, ep = asr.load_config()
 assert ep is None, ep
 os.environ.pop("QWEN_ASR_WORKSPACE_ID", None)
 
-# hotwords: a terms file loads, missing file is empty not fatal
-import tempfile
-with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as fh:
-    fh.write("Orca\n主会话\n"); _hw = fh.name
-words = asr.load_hotwords(_hw)
-for w in ("Orca", "主会话"):
+# hotwords: real file loads Bruce's terms, missing file is empty not fatal
+words = asr.load_hotwords(os.path.join(BASE, "asr_hotwords.md"))
+for w in ("露娜", "Orca", "Paseo", "Slack", "frailo", "主会话",
+          "伏龙", "cnfulo", "同步带", "Bruce"):
     assert w in words, w
 assert asr.load_hotwords("/nonexistent/hotwords.md") == []
 

@@ -19,7 +19,7 @@ does NOT mark replied.jsonl and sends no message text.
 
 --dry-run: offline request-construction check. Validates the bound
 sender and prints the two request shapes with every secret redacted;
-makes no network call. Live behaviour is unverified until the operator sees
+makes no network call. Live behaviour is unverified until Bruce sees
 the indicator in WeChat; a FAIL here must never block the real reply.
 """
 import base64

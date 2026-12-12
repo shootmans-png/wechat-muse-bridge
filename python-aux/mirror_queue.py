@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mirror queue: code-generated verbatim mirror pairs (the operator 2026-12-08).
+"""Mirror queue: code-generated verbatim mirror pairs (Bruce 2026-12-08).
 
 responder_send.py / followup_send.py append one record per sent reply to
 mirror-queue.jsonl at send time (original display text + reply text,

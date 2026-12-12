@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
-"""Unified structured run log for the WeChat bridge (audit step 10).
+"""Unified structured run log for the WeChat bridge.
+
+Audit step 10 mechanism; wired into hot paths 2026-12-12 (framework
+tuning P0-3, Bruce confirmed): message arrival/read (responder_check),
+reply/follow-up send ok/fail/duplicate, typing on/off, task stage
+check-ins (task_advance), approval expect/detected/done
+(approval_notify), responder lease acquire/renew-reject/release and
+respawn escalation claim/cap/reset (self_heal).
 
 One append-only JSONL file, one record per operation:
-  {"ts": ISO-8601 UTC, "event": str, "result": str, "detail": ...}
-instead of scattered inbox/replied/mirror/serve logs with differing
-formats. Existing logs stay as they are; callers add a run_log entry
-alongside their work (integration into send/check paths is a separate,
-the operator-approved change -- this module only provides the mechanism).
+  {"ts": ISO-8601 UTC, "event": str, "result": str,
+   "message_id": ..., "task_id": ..., "stage": ..., "actor": ...,
+   "duration_ms": ..., "attempt": ..., "detail": {...}}
+Correlation fields are promoted to top level when present in detail,
+so weekly metrics can answer "which stage, how long" without digging.
+Detail must carry IDs/stages only -- never message text (text-like
+keys are redacted) and never tokens.
 
 Safety: detail values under keys that look like credentials
 (token/secret/password/key/authorization/cookie/session) are redacted
@@ -30,7 +39,11 @@ from datetime import datetime, timezone
 BASE = os.path.expanduser("~/workspace/wechat-bridge")
 DEFAULT_PATH = os.path.join(BASE, "run-log.jsonl")
 _SENSITIVE = ("token", "secret", "password", "passwd", "api_key", "apikey",
-              "authorization", "cookie", "credential", "private_key")
+              "authorization", "cookie", "credential", "private_key",
+              "session")
+_TEXT_KEYS = ("text", "original_text", "reply_text", "summary", "what")
+_CORRELATION = ("message_id", "task_id", "stage", "actor",
+                "duration_ms", "attempt")
 
 
 def log_path():
@@ -39,7 +52,8 @@ def log_path():
 
 def _redact(value):
     if isinstance(value, dict):
-        return {k: ("<redacted>" if any(s in k.lower() for s in _SENSITIVE)
+        return {k: ("<redacted>" if (any(s in k.lower() for s in _SENSITIVE)
+                                     or k.lower() in _TEXT_KEYS)
                     else _redact(v)) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_redact(v) for v in value]
@@ -50,6 +64,10 @@ def log_event(event, result, detail=None, path=None):
     """Append one structured record. Returns the record written."""
     rec = {"ts": datetime.now(timezone.utc).isoformat(),
            "event": str(event), "result": str(result)}
+    if isinstance(detail, dict):
+        for key in _CORRELATION:
+            if detail.get(key) is not None:
+                rec[key] = detail[key]
     if detail is not None:
         rec["detail"] = _redact(detail)
     target = path or log_path()
@@ -65,6 +83,15 @@ def log_event(event, result, detail=None, path=None):
     except OSError:
         pass
     return rec
+
+
+def log_event_safe(event, result, detail=None, path=None):
+    """log_event that never raises: hot paths must not fail (or worse,
+    report failure after a successful send) because logging failed."""
+    try:
+        return log_event(event, result, detail, path=path)
+    except Exception:
+        return None
 
 
 def tail(n=20, path=None):

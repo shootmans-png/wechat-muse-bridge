@@ -17,16 +17,29 @@ a retry of a >4000-char follow-up resumes chunking instead of
 resending accepted chunks (see bridge_common.run_rust_send for the
 pre-rebuild fallback).
 """
-import json, os, sys, uuid
+import json, os, sys, time as _time, uuid
 from datetime import datetime, timezone
 BASE = os.path.expanduser("~/workspace/wechat-bridge")
 sys.path.insert(0, BASE)
 from bridge_common import (already_sent, append_jsonl_fsync,
+                           check_lease_fence,
                            original_display, progress_key, run_rust_send,
                            send_lock)
+try:
+    from run_log import log_event_safe as _log
+except Exception:
+    def _log(*a, **k):
+        return None
+_T0 = _time.time()
+if not check_lease_fence():
+    _log("followup_send", "fail", {"stage": "send", "actor": "responder",
+         "reason": "lease_lost"})
+    print("FAIL lease-lost"); sys.exit(1)
 mid = int(sys.argv[1])
 reply = sys.stdin.read().strip()
 if not reply:
+    _log("followup_send", "fail", {"message_id": mid, "stage": "send",
+         "actor": "responder", "reason": "empty_reply"})
     print("FAIL empty-reply"); sys.exit(1)
 with send_lock():
     try:
@@ -35,6 +48,8 @@ with send_lock():
     except Exception:
         bound = None
     if not bound:
+        _log("followup_send", "fail", {"message_id": mid,
+             "stage": "send", "actor": "responder", "reason": "no_bound_sender"})
         print("FAIL no-bound-sender"); sys.exit(1)
     rec = None
     with open(f"{BASE}/inbox.jsonl", encoding="utf-8") as f:
@@ -44,20 +59,39 @@ with send_lock():
             if (r.get("message") or {}).get("message_id") == mid:
                 rec = r; break
     if rec is None:
+        _log("followup_send", "fail", {"message_id": mid,
+             "stage": "send", "actor": "responder", "reason": "not_found"})
         print("FAIL not-found"); sys.exit(1)
     msg = rec["message"]; to = msg["from_user_id"]
     if to != bound:
+        _log("followup_send", "fail", {"message_id": mid,
+             "stage": "send", "actor": "responder", "reason": "wrong_sender"})
         print("FAIL wrong-sender"); sys.exit(1)
     if already_sent(mid, reply):
+        _log("followup_send", "duplicate", {"message_id": mid, "stage": "send",
+             "actor": "responder"})
         print("ALREADY-SENT"); sys.exit(0)
     res = run_rust_send(to, reply, msg.get("context_token") or "",
                         progress_key(mid, reply, "followup"))
     out = (res.stdout + res.stderr).strip()
     if res.returncode != 0 or "sendMessage OK" not in out:
+        _log("followup_send", "fail", {"message_id": mid, "stage": "send",
+             "actor": "responder", "reason": "send_failed",
+             "transport": getattr(res, "transport", None),
+             "duration_ms": int((_time.time() - _T0) * 1000)})
         print("FAIL send rc=%d %s" % (res.returncode, out[:200])); sys.exit(1)
     now = datetime.now(timezone.utc).isoformat()
     append_jsonl_fsync(f"{BASE}/mirror-queue.jsonl",
                        {"queue_id": uuid.uuid4().hex, "message_id": mid,
                         "original": original_display(rec),
                         "reply_text": reply, "ts": now})
+    _log("followup_send", "ok", {"message_id": mid, "stage": "sent",
+         "actor": "responder",
+         "transport": getattr(res, "transport", None),
+         "duration_ms": int((_time.time() - _T0) * 1000)})
+    try:
+        import responder_heartbeat as _hb
+        _hb.beat_if_agent("reporting", message_id=mid)
+    except Exception:
+        pass
     print("SENT")

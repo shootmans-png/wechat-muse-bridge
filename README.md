@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/Rust-2024-orange.svg)
-![Status](https://img.shields.io/badge/status-0.2.0-blue.svg)
+![Status](https://img.shields.io/badge/status-0.3.0-blue.svg)
 
 **Command Muse from WeChat—no new app to open, just send a message and let your AI assistant get to work.** `wechat-muse-bridge` is a safety-conscious Rust bridge for the iLink Bot protocol: QR binding, long-poll message receiving, deduplication, an always-on daemon, and a clean external responder interface that lets your own agent, script, or service generate replies. It is built for people who want to command a personal assistant from the chat app they already use every day, without handing reply generation to the transport layer. Python helper scripts from the original Luna deployment are included for media handling, typing indicators, health checks, mirroring, and operations.
 
@@ -55,6 +55,12 @@ The responder answers directly and fast; heavy or long work runs in parallel sub
   - `rotate_logs.py`: dry-run by default; copytruncate rotation of oversized plain-text logs, preserving the live file's inode so writers keep logging without a restart. Record files (inbox/replied/mirror JSONL) are never rotated here.
 - **Voice helpers**: `qwen_asr.py` is a default-off Alibaba Qwen3-ASR-Flash transcription helper — with no operator-supplied credential it makes no network call and the caller falls back to WeChat's own transcription. `python-aux/tools/silk_to_wav.js` decodes WeChat Silk v3 voice files to WAV (24 kHz default).
 - **Tests**: new offline tests cover task tickets, the audit fixes, and the Qwen ASR helper (`python-aux/tests/test_task_tickets.py`, `test_audit_fixes.py`, `test_qwen_asr.py`).
+
+- **Framework hardening (P0/P1, 0.3.0)**: unified task registry with stage gates (`task_advance.py`), an approval gate that notifies the operator before an approval card blocks work (`approval_notify.py`), and a singleton responder lease (`responder_lease.py`) so only one responder instance owns replies.
+- **Heartbeat split**: agent heartbeat vs script heartbeat are tracked separately (`responder_heartbeat.py`), keepalive respawns are capped, the registry judges "down" from both signals, and only the responder renews the lease — a live script can no longer mask a dead agent.
+- **Send IPC connection reuse**: replies go through the long-running daemon over a local socket with a reused connection instead of a fresh connection per reply, with automatic fallback (`rust/tests/e2e_send_ipc.sh`, `python-aux/tests/test_send_ipc.py`).
+- **Deep optimization**: bounded check-state, a duplicate-detection window, heartbeat throttling, and tail scans instead of full-file rescans, so long-running deployments stay fast as logs grow.
+- Removed the legacy coordinator `pending.py`; task tickets are the single queue.
 
 See [CHANGELOG.md](CHANGELOG.md) for the release notes.
 

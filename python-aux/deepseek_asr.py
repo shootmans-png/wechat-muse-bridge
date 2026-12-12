@@ -3,7 +3,7 @@
 
 Default OFF. Normal voice path uses WeChat's own transcription and
 never calls this. Responder may call it only when wechat_text is
-empty/missing or the operator explicitly asks to re-transcribe (重转).
+empty/missing or Bruce explicitly asks to re-transcribe (重转).
 
 Usage: python3 deepseek_asr.py <message_id>
 Prints {"text": ..., "duration_ms": ...} or {"error": <reason>}.

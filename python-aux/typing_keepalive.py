@@ -23,10 +23,19 @@ import subprocess
 import sys
 import time
 
-BASE = os.path.expanduser("~/workspace/wechat-bridge")
+BASE = os.environ.get("WECHAT_BRIDGE_BASE") or os.path.expanduser(
+    "~/workspace/wechat-bridge")
+import sys as _sys
+_sys.path.insert(0, BASE)
+_sys.path.insert(0, os.path.expanduser("~/workspace/wechat-bridge"))
+try:
+    from run_log import log_event_safe as _log
+except Exception:
+    def _log(*a, **k):
+        return None
 STATE = os.path.join(BASE, "state")
 INTERVAL = 5
-MAX_SECONDS = 7200  # renew until stop; 2h safety cap (the operator 2026-12-08)
+MAX_SECONDS = 7200  # renew until stop; 2h safety cap (Bruce 2026-12-08)
 
 
 def pid_path(mid):
@@ -106,7 +115,7 @@ def main():
             os.chmod(_sp, 0o600)
         except Exception:
             pass
-        # Reference-counted (the operator 2026-12-09): each task registers its
+        # Reference-counted (Bruce 2026-12-09): each task registers its
         # own loop; the indicator stays while any task is active and
         # only stops when the last task stops.
         stop(mid, quiet=True)
@@ -120,6 +129,8 @@ def main():
             f.write(str(proc.pid))
         os.replace(_tmp, pid_path(mid))
         os.chmod(pid_path(mid), 0o600)
+        _log("typing", "on", {"message_id": int(mid), "stage": "typing_on",
+             "actor": "responder"})
         print("TYPING-KEEPALIVE-ON")
     elif cmd == "stop":
         stop(mid)
@@ -146,6 +157,8 @@ def main():
                 call_indicator(mid, 2)
             except Exception:
                 pass
+        _log("typing", "off", {"message_id": int(mid),
+             "stage": "typing_off", "actor": "responder"})
         print("TYPING-KEEPALIVE-OFF")
     else:
         print("FAIL unknown-command")

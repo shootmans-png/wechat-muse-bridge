@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/Rust-2024-orange.svg)
-![Status](https://img.shields.io/badge/status-0.2.0-blue.svg)
+![Status](https://img.shields.io/badge/status-0.3.0-blue.svg)
 
 **WeChat에서 Muse에게 지시하세요. 새 앱을 열 필요 없이 메시지 하나면 AI 어시스턴트가 바로 일을 시작합니다.** `wechat-muse-bridge`는 안전을 중시한 iLink Bot 프로토콜용 Rust 브리지입니다. QR 연결, 롱폴링 수신, 중복 제거, 상주 데몬, 그리고 자신의 에이전트나 스크립트, 서비스가 답장을 생성할 수 있는 외부 responder 인터페이스를 제공합니다. 매일 사용하는 채팅 앱에서 개인 어시스턴트를 지시하고 싶은 사람을 위한 프로젝트입니다. 원래 Luna 운영에 사용된 Python 보조 스크립트도 포함되어 있습니다.
 
@@ -24,6 +24,12 @@ responder는 직접·빠르게 답장하고, 무겁거나 오래 걸리는 작�
   - `rotate_logs.py`：기본은 dry-run. 커진 일반 텍스트 로그를 copytruncate로 로테이션하며 inode를 유지해 기록자는 재시작 없이 계속 기록합니다. inbox/replied/mirror 같은 기록 파일은 대상이 아닙니다.
 - **음성 도우미**：`qwen_asr.py`는 기본 꺼짐인 Alibaba Qwen3-ASR-Flash 전사 도우미입니다. 운영자가 자격 증명을 제공하지 않으면 네트워크에 접속하지 않고, 호출자는 WeChat 자체 전사로 폴백합니다. `python-aux/tools/silk_to_wav.js`는 WeChat Silk v3 음성을 WAV로 디코딩합니다(기본 24 kHz).
 - **테스트**：태스크 티켓, 감사 수정, Qwen ASR 도우미에 대한 오프라인 테스트 추가(`python-aux/tests/test_task_tickets.py`, `test_audit_fixes.py`, `test_qwen_asr.py`).
+
+- **프레임워크 강화(P0/P1, 0.3.0)**: 단계 게이트가 있는 통합 태스크 레지스트리(`task_advance.py`), 승인 카드가 작업을 막기 전에 운영자에게 알리는 승인 게이트(`approval_notify.py`), responder 싱글턴 리스(`responder_lease.py`)로 답장을 맡는 인스턴스는 항상 하나뿐입니다.
+- **하트비트 분리**: 에이전트 하트비트와 스크립트 하트비트를 따로 추적하고(`responder_heartbeat.py`), keepalive 재시작 횟수에 상한을 두며, 레지스트리는 두 신호로 "다운"을 판단하고, 리스는 responder만 갱신할 수 있습니다. 스크립트가 살아 있어도 죽은 에이전트를 가릴 수 없습니다.
+- **전송 IPC 연결 재사용**: 답장은 로컬 소켓으로 상주 데몬을 거치며 연결을 재사용합니다. 답장마다 새 연결을 만들지 않고 실패 시 자동 폴백합니다(`rust/tests/e2e_send_ipc.sh`, `python-aux/tests/test_send_ipc.py`).
+- **심층 최적화**: 유계 check-state, 중복 감지 윈도우, 하트비트 스로틀링, 전체 재스캔 대신 꼬리 스캔으로 로그가 커져도 속도를 유지합니다.
+- 구 코디네이터 `pending.py` 제거. 태스크 티켓이 유일한 큐입니다.
 
 릴리스 노트는 [CHANGELOG.md](CHANGELOG.md)를 참조하세요.
 

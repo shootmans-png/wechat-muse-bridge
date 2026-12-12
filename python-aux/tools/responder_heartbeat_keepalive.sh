@@ -1,29 +1,23 @@
 #!/usr/bin/env bash
-# Heartbeat keepalive for one responder message (M3, extended 2026-12-08).
+# Heartbeat keepalive for one responder message (M3; heartbeat P1
+# 2026-12-12, Bruce approved).
 # Usage: responder_heartbeat_keepalive.sh <message_id>
-# Rewrites the responder heartbeat every 10 s while the message is being
-# worked on, so the hook does not mistake a busy responder for a dead one
-# and wake a duplicate fallback worker. Exits as soon as <message_id>
-# appears in replied.jsonl (a progress reply counts). Note (audit
-# 2026-12-12): the hook is health-only now; after a progress reply a long
-# task has no heartbeat writer and can look stale at 90 s. That false-down
-# window is handled by the respawn pre-check in SESSION-RESPAWN.md
-# section 4, not by extending this bound.
-#
-# Bound: 1800 s (30 min) at most (raised 2026-12-08, the operator item 3). The progress rule sends a
-# first reply for tasks expected to run >~60 s, but a task can turn out
-# long only after a blocking tool call (browser, document, transcription)
-# that runs minutes before any reply is possible; the old 120 s bound
-# expired inside such calls and the hook woke a duplicate. The bound
-# covers those while still bounding the damage of a truly dead responder:
-# after the bound the heartbeat goes stale, the hook's 90 s freshness
-# check fails, and the fallback worker takes over. A longer/unbounded
-# keepalive would mask a dead responder indefinitely, so do not raise
-# this without a liveness signal from the responder itself.
-# The heartbeat also carries message_id + keepalive_until so readers can
-# refuse to treat an over-age keepalive as alive even if ts looks fresh
-# (now > keepalive_until + 90 => stale; SESSION-RESPAWN.md section 2).
-# Heartbeat writes are atomic (tmp+rename, 0600). Dedup (audit step 5):
+# While the message is being worked on, writes only the SCRIPT
+# signal via responder_heartbeat.py keepalive: agent_ts/session_id/
+# stage are preserved untouched and the singleton lease is NEVER
+# renewed here (only the responder agent's own beat renews it).
+# Cap: 600 s from the last AGENT beat (or keepalive start for a
+# legacy heartbeat with no agent signal). If the responder has not
+# returned/beaten within the cap, this stops substituting, the
+# heartbeat goes stale and the alarm can fire -- a healthy
+# keepalive process must not mask a dead agent session. Delegated
+# work beyond the cap is covered by the task-registry half of the
+# down judgement (responder_heartbeat.assess), not by extending
+# this bound. Exits as soon as <message_id> appears in
+# replied.jsonl (a progress reply counts), or the agent beats for
+# a different message.
+# Heartbeat writes are atomic (tmp+rename, 0600, flock-guarded).
+# Dedup (audit step 5):
 # one keepalive per message_id via state/keepalive-<message_id>.pid;
 # a second invocation for the same message exits 0 immediately if the
 # recorded PID is a live keepalive for that message.
@@ -40,11 +34,11 @@ case "$MID" in ''|*[!0-9]*) echo "bad message_id" >&2; exit 2 ;; esac
 HB="${WECHAT_KEEPALIVE_HEARTBEAT:-$HOME/hooks/state/wechat-clawbot-responder-heartbeat.json}"
 REPLIED="${WECHAT_KEEPALIVE_REPLIED:-$HOME/workspace/wechat-bridge/replied.jsonl}"
 PIDFILE="${WECHAT_KEEPALIVE_PIDFILE:-$HOME/workspace/wechat-bridge/state/keepalive-$MID.pid}"
-MAX_SECS="${WECHAT_KEEPALIVE_MAX_SECS:-1800}"
+MAX_SECS="${WECHAT_KEEPALIVE_MAX_SECS:-600}"
 INTERVAL="${WECHAT_KEEPALIVE_INTERVAL_SECS:-10}"
-case "$MAX_SECS" in ''|*[!0-9]*) MAX_SECS=1800 ;; esac
+case "$MAX_SECS" in ''|*[!0-9]*) MAX_SECS=600 ;; esac
 case "$INTERVAL" in ''|*[!0-9]*) INTERVAL=10 ;; esac
-[ "$MAX_SECS" -gt 1800 ] && MAX_SECS=1800
+[ "$MAX_SECS" -gt 600 ] && MAX_SECS=600
 [ "$INTERVAL" -lt 1 ] && INTERVAL=1
 [ "$INTERVAL" -gt 30 ] && INTERVAL=30
 mkdir -p "$(dirname "$HB")" "$(dirname "$PIDFILE")"
@@ -89,11 +83,21 @@ while true; do
   if [ "$NOW" -ge "$UNTIL" ]; then
     exit 0
   fi
-  HB_TMP="$HB.tmp.$$"
-  printf '{"ts": %s, "message_id": %s, "keepalive_until": %s}' \
-    "$NOW" "$MID" "$UNTIL" > "$HB_TMP"
-  chmod 0600 "$HB_TMP" 2>/dev/null || true
-  mv -f "$HB_TMP" "$HB"
+  # Script-signal write only; rc 3 = cap reached (agent has not
+  # returned), stop substituting so the alarm can fire.
+  HB_PY="$(dirname "$0")/../responder_heartbeat.py"
+  [ -f "$HB_PY" ] || HB_PY="$HOME/workspace/wechat-bridge/responder_heartbeat.py"
+  if [ -f "$HB_PY" ]; then
+    WECHAT_RESPONDER_HEARTBEAT="$HB" python3 "$HB_PY" keepalive \
+      --message-id "$MID" --until "$UNTIL" >/dev/null 2>&1
+    [ "$?" -eq 3 ] && exit 0
+  else
+    HB_TMP="$HB.tmp.$$"
+    printf '{"ts": %s, "message_id": %s, "keepalive_until": %s}' \
+      "$NOW" "$MID" "$UNTIL" > "$HB_TMP"
+    chmod 0600 "$HB_TMP" 2>/dev/null || true
+    mv -f "$HB_TMP" "$HB"
+  fi
   # Sleep one interval, but not past the bound.
   REMAIN=$((UNTIL - NOW))
   if [ "$REMAIN" -lt "$INTERVAL" ]; then

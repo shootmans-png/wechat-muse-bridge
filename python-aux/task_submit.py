@@ -1,19 +1,30 @@
 #!/usr/bin/env python3
-"""Task ticket submission for the WeChat responder -> main-session
-coordinator refactor (the operator 2026-12-12).
+"""Unified task registry for ALL delegated WeChat work (framework
+tuning P0-1, Bruce confirmed 2026-12-12; extends the 2026-12-12
+handover tickets -- direct-answer model unchanged, ordinary direct
+answers need no ticket).
 
   task_submit.py submit --message-id <id> --text <verbatim original>
+      --executor subagent|main|responder [--label <short-label>]
       [--media <path>] [--kind text|voice|image|file|video]
       [--urgent] [--timeout-secs N] [--reply-hint short|detailed]
 
-Creates ~/workspace/wechat-bridge/tasks/<task_id>.json atomically
-(write .tmp + os.replace, mode 0600). task_id is
-wx-<message_id>-<4 hex>. Dedup: if a ticket already exists for the
-same message_id, the existing task_id is returned and nothing is
-rebuilt or re-notified. original_text is copied verbatim, never
-rewritten or summarised. No network, no secrets in logs.
+No ticket, no dispatch: sub-agent / main-session / own long work is
+registered BEFORE dispatch; the executor writes
+<task_id>.result.json; stages are checked in with task_advance.py
+(dispatched/running/result_ready/verified/reported/typing_off/closed;
+closed refuses until reported+typing_off are checked in).
+
+Creates tasks/<task_id>.json atomically (0600), task_id
+wx-<message_id>-<4 hex>. Dedup (flock-guarded): main/responder
+tickets dedup by message_id (legacy behaviour); subagent tickets
+dedup by (message_id, label) so parallel sub-agents on one message
+each get a ticket, and re-submitting the same labelled dispatch
+returns the existing ticket. original_text verbatim, never rewritten.
+Env: WECHAT_TASKS_DIR overrides tasks/ (tests).
 """
 import argparse
+import fcntl
 import json
 import os
 import secrets
@@ -21,7 +32,14 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 BASE = os.path.expanduser("~/workspace/wechat-bridge")
-TASKS_DIR = os.path.join(BASE, "tasks")
+TASKS_DIR = os.environ.get("WECHAT_TASKS_DIR") or os.path.join(BASE, "tasks")
+sys.path.insert(0, BASE)
+try:
+    from run_log import log_event_safe as _log
+except Exception:
+    def _log(*a, **k):
+        return None
+EXECUTORS = ("subagent", "main", "responder")
 
 UNFINISHED = ("queued", "running", "waiting_approval")
 
@@ -59,6 +77,20 @@ def list_tasks():
     return out
 
 
+def load_task(task_id):
+    path = os.path.join(TASKS_DIR, str(task_id) + ".json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def save_task(task):
+    atomic_write_json(
+        os.path.join(TASKS_DIR, str(task["task_id"]) + ".json"), task)
+
+
 def find_by_message_id(message_id):
     for task in list_tasks():
         if task.get("message_id") is not None and task.get("message_id") == message_id:
@@ -77,38 +109,87 @@ def atomic_write_json(path, data):
 
 
 def submit(message_id_raw, text, kind="text", media=None, urgent=False,
-           timeout_secs=1800, reply_hint="short", received_at=None):
+           timeout_secs=1800, reply_hint="short", received_at=None,
+           executor="main", label=None):
+    if executor not in EXECUTORS:
+        raise ValueError("bad executor: %r" % (executor,))
     message_id = _message_id_value(message_id_raw)
-    existing = find_by_message_id(message_id)
-    if existing is not None:
-        return {"task_id": existing["task_id"], "duplicate": True,
-                "status": existing.get("status")}
-    suffix = secrets.token_hex(2)
-    task_id = "wx-%s-%s" % (message_id_raw, suffix)
-    created = _now()
-    received = received_at or _iso(created)
-    task = {
-        "task_id": task_id,
-        "message_id": message_id,
-        "kind": kind,
-        "original_text": text,
-        "media_path": media,
-        "received_at": received,
-        "created_at": _iso(created),
-        "status": "queued",
-        "attempt": 1,
-        "max_attempts": 2,
-        "timeout_secs": int(timeout_secs),
-        "deadline_at": _iso(created + timedelta(seconds=int(timeout_secs))),
-        "context": {"recent_relevant": "", "files": []},
-        "reply_hint": reply_hint,
-        "urgent": bool(urgent),
-        "started_at": None,
-        "executor": None,
-        "last_heartbeat": None,
-    }
-    atomic_write_json(os.path.join(TASKS_DIR, task_id + ".json"), task)
-    return {"task_id": task_id, "duplicate": False, "status": "queued"}
+    os.makedirs(TASKS_DIR, exist_ok=True)
+    # flock around dedup-check + create: two concurrent submits for the
+    # same dispatch cannot both create (registry integrity).
+    lock_fd = os.open(os.path.join(TASKS_DIR, ".submit.lock"),
+                      os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        with os.fdopen(lock_fd, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for task in list_tasks():
+                if task.get("message_id") != message_id:
+                    continue
+                if executor == "subagent":
+                    if (task.get("executor") == "subagent" and label
+                            and task.get("label") == label
+                            and task.get("status") in UNFINISHED):
+                        _log("task_stage", "duplicate",
+                             {"message_id": message_id,
+                              "task_id": task["task_id"],
+                              "stage": task.get("stage") or "queued",
+                              "actor": executor})
+                        return {"task_id": task["task_id"],
+                                "duplicate": True,
+                                "status": task.get("status"),
+                                "stage": task.get("stage")}
+                elif task.get("executor") in (None, "main", "responder"):
+                    _log("task_stage", "duplicate",
+                         {"message_id": message_id,
+                          "task_id": task["task_id"],
+                          "stage": task.get("stage") or "queued",
+                          "actor": executor})
+                    return {"task_id": task["task_id"], "duplicate": True,
+                            "status": task.get("status"),
+                            "stage": task.get("stage")}
+            suffix = secrets.token_hex(2)
+            task_id = "wx-%s-%s" % (message_id_raw, suffix)
+            created = _now()
+            received = received_at or _iso(created)
+            task = {
+                "task_id": task_id,
+                "message_id": message_id,
+                "kind": kind,
+                "original_text": text,
+                "media_path": media,
+                "received_at": received,
+                "created_at": _iso(created),
+                "status": "queued",
+                "stage": "queued",
+                "stage_at": {"queued": _iso(created)},
+                "executor": executor,
+                "label": label,
+                "attempt": 1,
+                "max_attempts": 2,
+                "timeout_secs": int(timeout_secs),
+                "deadline_at": _iso(
+                    created + timedelta(seconds=int(timeout_secs))),
+                "context": {"recent_relevant": "", "files": []},
+                "reply_hint": reply_hint,
+                "urgent": bool(urgent),
+                "started_at": None,
+                "last_heartbeat": None,
+                "approval_what": None,
+                "approval_notified_at": None,
+            }
+            atomic_write_json(os.path.join(TASKS_DIR, task_id + ".json"),
+                              task)
+            _log("task_stage", "ok",
+                 {"message_id": message_id, "task_id": task_id,
+                  "stage": "queued", "actor": executor, "kind": kind})
+            return {"task_id": task_id, "duplicate": False,
+                    "status": "queued", "stage": "queued",
+                    "executor": executor}
+    finally:
+        try:
+            os.chmod(os.path.join(TASKS_DIR, ".submit.lock"), 0o600)
+        except OSError:
+            pass
 
 
 def main(argv=None):
@@ -125,6 +206,9 @@ def main(argv=None):
     s.add_argument("--reply-hint", default="short",
                    choices=["short", "detailed"])
     s.add_argument("--received-at", default=None)
+    s.add_argument("--executor", default="main", choices=list(EXECUTORS))
+    s.add_argument("--label", default=None,
+                   help="short dispatch label; subagent dedup key")
     args = p.parse_args(argv)
     if args.cmd != "submit":
         p.print_usage(sys.stderr)
@@ -133,7 +217,8 @@ def main(argv=None):
                     media=args.media, urgent=args.urgent,
                     timeout_secs=args.timeout_secs,
                     reply_hint=args.reply_hint,
-                    received_at=args.received_at)
+                    received_at=args.received_at,
+                    executor=args.executor, label=args.label)
     print(json.dumps(result, ensure_ascii=False))
     return 0
 

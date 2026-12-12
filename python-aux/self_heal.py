@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Self-healing gate for the WeChat bridge (the operator, 2026-12-09).
+"""Self-healing gate for the WeChat bridge (Bruce, 2026-12-09).
 
 Mechanism:
 - The program may automatically DETECT problems and record an alert.
-- It must NOT analyse or fix code until the operator approves each step.
+- It must NOT analyse or fix code until Bruce approves each step.
 - Approval is recorded explicitly:
     self_heal.py approve-analysis <alert_id>
     self_heal.py approve-fix <alert_id>
@@ -16,9 +16,12 @@ maintenance cron and once per health-hook respawn/cap notice; see
 SESSION-RESPAWN.md section 6. Until the parent wires cron/hook, nothing
 calls it automatically. Detection never auto-fixes (two-approval gate).
 
-Heartbeat policy (audit step 5; SESSION-RESPAWN.md section 2): responder
-and supervisor heartbeats are stale at age >= 90 s. A keepalive heartbeat
-past keepalive_until + 90 s is refused even if ts looks fresh.
+Heartbeat policy (audit step 5 + heartbeat P1; SESSION-RESPAWN.md
+section 2): supervisor heartbeat stale at age >= 90 s. Responder
+down judgement is responder_heartbeat.assess(): agent beat age
+(session_id+stage) AND task-registry progression -- tasks
+progressing = not down; agent stale + no task progressing (incl.
+keepalive/watcher empty-spinning or an expired lease) = down.
 
 Escalation cap (audit step 2; SESSION-RESPAWN.md section 3):
     self_heal.py escalation claim <responder_down|supervisor_down|listener_down>
@@ -51,6 +54,14 @@ ESCALATION_KINDS = ("responder_down", "supervisor_down", "listener_down")
 UNFINISHED = ("queued", "running", "waiting_approval")
 TICKET_STALE_GRACE_SECS = 3600
 TICKET_MAX_AGE_SECS = 86400
+
+
+sys.path.insert(0, BASE)
+try:
+    from run_log import log_event_safe as _log
+except Exception:
+    def _log(*a, **k):
+        return None
 
 
 def load_alerts():
@@ -181,11 +192,14 @@ def ticket_counts(now=None):
 REQUIRED_FILES = [
     "responder_watch.sh", "supervisor_watch.sh", "responder_check.py",
     "responder_send.py", "followup_send.py", "send_media.py",
-    "media_download.py", "mirror_queue.py", "pending.py",
+    "media_download.py", "mirror_queue.py",
     "typing_keepalive.py", "typing_indicator.py", "status.py",
     "archive_records.py", "latency_stats.py", "bridge_common.py",
     "deepseek_asr.py", "deepseek_search.py", "回复员岗位职责.md",
     "task_submit.py", "task_poll.py", "task_status.py", "qwen_asr.py",
+    "task_advance.py", "approval_notify.py", "responder_lease.py",
+    "responder_heartbeat.py",
+    "run_log.py", "audit_trail.py",
     "tools/responder_heartbeat_keepalive.sh", "self_heal.py",
     "SESSION-RESPAWN.md",
     "state/session.json", "inbox.jsonl", "replied.jsonl",
@@ -218,9 +232,16 @@ def detect():
     if heartbeat_stale(os.path.expanduser(
             "~/hooks/state/wechat-clawbot-supervisor-heartbeat.json")):
         issues.append("supervisor_heartbeat_stale")
-    if heartbeat_stale(os.path.expanduser(
-            "~/hooks/state/wechat-clawbot-responder-heartbeat.json")):
-        issues.append("responder_heartbeat_stale")
+    try:
+        import responder_heartbeat as _hb
+        _verdict = _hb.assess()
+        if _verdict["down"]:
+            issues.append("responder_heartbeat_stale")
+            issues.append("responder_down_reason:" + _verdict["reason"])
+    except Exception:
+        if heartbeat_stale(os.path.expanduser(
+                "~/hooks/state/wechat-clawbot-responder-heartbeat.json")):
+            issues.append("responder_heartbeat_stale")
     for log_name in ("serve.log", "supervisor.log"):
         try:
             tail = log_tail(os.path.join(BASE, log_name))
@@ -278,7 +299,7 @@ def check():
         "status": "open",
         "analysis_approved": False,
         "fix_approved": False,
-        "next_step": "report_to_operator_wait_analysis_approval",
+        "next_step": "report_to_bruce_wait_analysis_approval",
     }
     save_alert(rec)
     print(json.dumps(rec, ensure_ascii=False))
@@ -352,6 +373,8 @@ def escalation(action, kind=None, now=None):
                         "cap": ESCALATION_CAP,
                         "window_secs": ESCALATION_WINDOW_SECS,
                         "suppressed": rec.get("suppressed", 0),
+                        "capped_episode": bool(
+                            rec.get("capped_episode")),
                         "next_allowed_ts": (
                             int(min(attempts) + ESCALATION_WINDOW_SECS)
                             if len(attempts) >= ESCALATION_CAP else now),
@@ -365,16 +388,25 @@ def escalation(action, kind=None, now=None):
                 state[kind] = {"attempts": [], "suppressed": 0,
                                "reset_ts": now}
                 atomic_write_json(ESCALATION_PATH, state)
+                _log("respawn_escalation", "reset",
+                     {"stage": kind, "actor": "hook"})
                 print(json.dumps({"ok": True, "kind": kind,
                                   "reset": True}, ensure_ascii=False))
                 return 0
             # claim
             if len(attempts) >= ESCALATION_CAP:
+                # P0-4: capped notice ONCE per episode; repeat claims
+                # stay quiet until reset (recovery) clears the marker.
+                first_capped = not rec.get("capped_episode")
                 rec = {"attempts": attempts,
                        "suppressed": rec.get("suppressed", 0) + 1,
-                       "last_suppressed_ts": now}
+                       "last_suppressed_ts": now,
+                       "capped_episode": True}
                 state[kind] = rec
                 atomic_write_json(ESCALATION_PATH, state)
+                _log("respawn_escalation", "capped",
+                     {"stage": kind, "actor": "hook",
+                      "attempt": len(attempts)})
                 print(json.dumps({
                     "ok": False, "allowed": False, "kind": kind,
                     "attempts_in_window": len(attempts),
@@ -382,12 +414,16 @@ def escalation(action, kind=None, now=None):
                     "window_secs": ESCALATION_WINDOW_SECS,
                     "next_allowed_ts": int(
                         min(attempts) + ESCALATION_WINDOW_SECS),
-                    "notice": "cap_reached_manual_intervention_needed",
+                    "notice": ("cap_reached_manual_intervention_needed"
+                               if first_capped else None),
+                    "notice_once": first_capped,
                 }, ensure_ascii=False))
                 return 3
             attempts.append(now)
             state[kind] = {"attempts": attempts,
                            "suppressed": rec.get("suppressed", 0),
+                        "capped_episode": bool(
+                            rec.get("capped_episode")),
                            "last_claim_ts": now}
             atomic_write_json(ESCALATION_PATH, state)
             print(json.dumps({

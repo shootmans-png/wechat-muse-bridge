@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/Rust-2024-orange.svg)
-![Status](https://img.shields.io/badge/status-0.2.0-blue.svg)
+![Status](https://img.shields.io/badge/status-0.3.0-blue.svg)
 
 **WeChat から Muse に指示を。新しいアプリを開かず、メッセージを送るだけで AI アシスタントが働き始めます。** `wechat-muse-bridge` は、安全性を重視した iLink Bot プロトコル用 Rust ブリッジです。QR バインド、ロングポーリング受信、重複排除、常駐デーモン、そして自分のエージェントやスクリプト、サービスが返信を生成できる外部 responder インターフェースを備えています。毎日使うチャットアプリから個人アシスタントを操作したい人のためのプロジェクトです。元の Luna 運用で使われた Python 補助スクリプトも含まれます。
 
@@ -24,6 +24,12 @@ responder は直接・高速に返信し、重い作業や長時間の作業は�
   - `rotate_logs.py`：既定は dry-run。大きくなったプレーンテキストログを copytruncate でローテーションし、inode を保つため書き手は再起動なしで記録を続けられます。inbox/replied/mirror などの記録ファイルは対象外です。
 - **音声ヘルパー**：`qwen_asr.py` は既定オフの Alibaba Qwen3-ASR-Flash 文字起こしヘルパーです。運用者が認証情報を用意しなければネットワーク接続せず、呼び出し側は WeChat 自身の文字起こしにフォールバックします。`python-aux/tools/silk_to_wav.js` は WeChat Silk v3 音声を WAV にデコードします（既定 24 kHz）。
 - **テスト**：タスクチケット、監査修正、Qwen ASR ヘルパーのオフラインテストを追加（`python-aux/tests/test_task_tickets.py`、`test_audit_fixes.py`、`test_qwen_asr.py`）。
+
+- **フレームワーク強化（P0/P1、0.3.0）**：ステージゲート付き統一タスクレジストリ（`task_advance.py`）、承認カードが作業を止める前に運用者へ通知する承認ゲート（`approval_notify.py`）、responder のシングルトンリース（`responder_lease.py`）により、返信を担当するのは常に1インスタンスだけです。
+- **ハートビート分離**：エージェントとスクリプトのハートビートを分けて追跡し（`responder_heartbeat.py`）、keepalive の再起動回数に上限を設け、レジストリは両信号で「ダウン」を判定し、リースを更新できるのは responder だけです。スクリプトが生きていても死んだエージェントを隠せません。
+- **送信 IPC の接続再利用**：返信はローカルソケット経由で常駐デーモンを通し、接続を再利用します。返信ごとの新規接続は不要で、失敗時は自動フォールバックします（`rust/tests/e2e_send_ipc.sh`、`python-aux/tests/test_send_ipc.py`）。
+- **深い最適化**：有界な check-state、重複検出ウィンドウ、ハートビートのスロットリング、全体再スキャンの代わりの末尾スキャンにより、ログが育っても高速なままです。
+- 旧コーディネーター `pending.py` を削除。タスクチケットが唯一のキューです。
 
 リリースノートは [CHANGELOG.md](CHANGELOG.md) を参照してください。
 

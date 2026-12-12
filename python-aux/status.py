@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""One-line bridge health status (the operator 2026-12-08). No secrets printed.
+"""One-line bridge health status (Bruce 2026-12-08). No secrets printed.
 
 待办 counts unfinished tasks/ tickets (queued/running/waiting_approval),
 not the archived legacy state/pending-delegations.jsonl (audit step 3).
 Stale tickets (deadline passed by >3600 s, or created >86400 s ago) and
 corrupt ticket files are shown explicitly; tickets are never deleted here.
-Supervisor heartbeat stale threshold is the unified 90 s
-(SESSION-RESPAWN.md section 2)."""
+Supervisor heartbeat stale threshold is the unified 90 s;
+responder health is responder_heartbeat.assess() (agent beat +
+task registry, heartbeat P1; SESSION-RESPAWN.md section 2)."""
 import json, os, time
 from datetime import datetime
 BASE = os.path.expanduser("~/workspace/wechat-bridge")
@@ -85,6 +86,16 @@ if stale:
     _pending_text += "（过期 %d）" % stale
 if corrupt:
     _pending_text += "（损坏票据 %d）" % corrupt
-print("连接：%s；消息 %d/%d 已回；待办 %s；待镜像 %d；监督心跳 %s" % (
+try:
+    import sys as _sys
+    _sys.path.insert(0, BASE)
+    import responder_heartbeat as _hb
+    _v = _hb.assess()
+    _resp = ("异常(" + _v["reason"] + ")" if _v["down"] else
+             "正常(" + str(_v.get("stage") or _v["reason"]) + ")")
+except Exception:
+    _resp = "未知"
+print("连接：%s；消息 %d/%d 已回；待办 %s；待镜像 %d；监督心跳 %s；回复心跳 %s" % (
     "监听运行中" if listener else "监听未运行", replied, inbox,
-    _pending_text, unmirrored, ("正常" if sup is not None and sup < 90 else "异常")))
+    _pending_text, unmirrored,
+    ("正常" if sup is not None and sup < 90 else "异常"), _resp))

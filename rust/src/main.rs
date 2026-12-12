@@ -26,7 +26,8 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -299,7 +300,10 @@ fn http_client() -> reqwest::blocking::Client {
     reqwest::blocking::Client::builder()
         .user_agent(BOT_AGENT)
         .tcp_keepalive(Duration::from_secs(60))
-        .pool_idle_timeout(Duration::from_secs(90))
+        // 300 s (was 90): with send IPC (below) replies reuse this
+        // pool, and replies are often minutes apart; TCP keepalive
+        // (60 s) keeps the idle connection honest in between.
+        .pool_idle_timeout(Duration::from_secs(300))
         .build()
         .expect("failed to build HTTP client")
 }
@@ -1237,7 +1241,7 @@ fn poll_loop(
         log(
             "Trial login stopped here by design: QR was never displayed, no session was saved, no account was bound.",
         );
-        log("Next step needs the operator's explicit go-ahead (see README.md).");
+        log("Next step needs Bruce's explicit go-ahead (see README.md).");
         0
     }
 }
@@ -2166,6 +2170,10 @@ fn cmd_serve(args: &ServeArgs) -> i32 {
         }
     };
     let client = http_client();
+    // Send IPC: replies from the Python senders go through this
+    // process (same connection pool as getUpdates) instead of a
+    // fresh `send` process + fresh TLS connection per reply.
+    spawn_send_ipc(client.clone());
     let mut seen = load_seen();
     let stop = Arc::new(AtomicBool::new(false));
     {
@@ -2561,6 +2569,193 @@ fn parse_context_token_stdin(buf: &str) -> Option<String> {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Send IPC — Python senders reuse this process's connection pool
+// (Bruce approved 2026-12-12: avoid a new connection per reply)
+//
+// `serve` listens on state/send.sock (0600, state/ is 0700). One JSON
+// line per connection: {"to","text","context_token","progress_key"}
+// -> one JSON line back: {"ok":true} | {"ok":false,"error":...}.
+// The Python senders (bridge_common.run_rust_send) fall back to the
+// one-shot `send` subprocess ONLY when connecting fails before any
+// request bytes are written (listener not restarted yet / socket
+// stale), so a possibly-sent reply is never resent by the fallback.
+// Kill switch: WECHAT_SEND_IPC=0 (serve side) / same env (Python).
+// Bound-sender gate is re-checked here against a freshly loaded
+// session, on top of the Python-side gate. Text/token never logged.
+// ---------------------------------------------------------------------------
+
+fn send_socket_file() -> PathBuf {
+    state_dir().join("send.sock")
+}
+
+const SEND_IPC_MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+
+struct SendIpcRequest {
+    to: String,
+    text: String,
+    context_token: Option<String>,
+    progress_key: Option<String>,
+}
+
+/// Pure request validation (unit-tested): shape + bound-sender gate.
+/// `bound` is session.ilink_user_id; missing bound refuses (fail
+/// closed, same as the Python senders).
+fn parse_send_ipc_request(
+    v: &Value,
+    bound: Option<&str>,
+) -> Result<SendIpcRequest, String> {
+    let to = v
+        .get("to")
+        .and_then(|x| x.as_str())
+        .filter(|x| !x.is_empty())
+        .ok_or("bad request: missing to")?;
+    let text = v
+        .get("text")
+        .and_then(|x| x.as_str())
+        .filter(|x| !x.is_empty())
+        .ok_or("bad request: missing text")?;
+    match bound {
+        Some(b) if b == to => {}
+        _ => return Err("refused: recipient is not the bound sender".into()),
+    }
+    let opt = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(str::to_string)
+    };
+    Ok(SendIpcRequest {
+        to: to.to_string(),
+        text: text.to_string(),
+        context_token: opt("context_token"),
+        progress_key: opt("progress_key"),
+    })
+}
+
+fn handle_send_ipc_conn(
+    stream: UnixStream,
+    client: &reqwest::blocking::Client,
+    send_serial: &Mutex<()>,
+) {
+    let mut writer = match stream.try_clone() {
+        Ok(w) => w,
+        Err(_) => return,
+    };
+    let reply = |writer: &mut UnixStream, ok: bool, error: Option<&str>| {
+        let mut body = json!({"ok": ok});
+        if let Some(e) = error {
+            body["error"] = json!(e);
+        }
+        let _ = writeln!(writer, "{body}");
+        let _ = writer.flush();
+    };
+    // Bounded read: one line, hard cap, so a stuck/garbage client
+    // cannot grow memory or hold the serial lock forever.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let mut line = String::new();
+    let read = BufReader::new(&stream)
+        .take(SEND_IPC_MAX_REQUEST_BYTES as u64 + 1)
+        .read_line(&mut line);
+    if read.is_err() || line.len() > SEND_IPC_MAX_REQUEST_BYTES {
+        reply(&mut writer, false, Some("bad request: unreadable/oversize"));
+        return;
+    }
+    let value: Value = match serde_json::from_str(line.trim()) {
+        Ok(v) => v,
+        Err(_) => {
+            reply(&mut writer, false, Some("bad request: not JSON"));
+            return;
+        }
+    };
+    // Fresh session per request: a rebind/token rotation is picked
+    // up without restarting serve; the pool is keyed by host, so a
+    // baseurl change just opens a connection to the new host.
+    let session = match load_session() {
+        Ok(Some(s)) => s,
+        _ => {
+            reply(&mut writer, false, Some("not logged in (no session)"));
+            return;
+        }
+    };
+    let req = match parse_send_ipc_request(&value, session.ilink_user_id.as_deref()) {
+        Ok(r) => r,
+        Err(e) => {
+            log(&format!("send ipc: {e}"));
+            reply(&mut writer, false, Some(&e));
+            return;
+        }
+    };
+    // Serialise sends (progress-file safety), matching the Python
+    // send_lock the subprocess path already runs under.
+    let _guard = send_serial.lock().unwrap_or_else(|e| e.into_inner());
+    match do_send(
+        client,
+        &session,
+        &req.to,
+        &req.text,
+        req.context_token.as_deref(),
+        req.progress_key.as_deref(),
+    ) {
+        Ok(_) => {
+            log("send ipc: sendMessage OK.");
+            reply(&mut writer, true, None);
+        }
+        Err(e) => {
+            let msg = e.message();
+            log(&format!("send ipc: sendMessage failed: {msg}"));
+            reply(&mut writer, false, Some(&msg));
+        }
+    }
+}
+
+fn spawn_send_ipc(client: reqwest::blocking::Client) {
+    if std::env::var("WECHAT_SEND_IPC").as_deref() == Ok("0") {
+        log("send ipc: disabled by WECHAT_SEND_IPC=0; Python senders use the send subprocess.");
+        return;
+    }
+    let path = send_socket_file();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    // Safe to unlink: cmd_serve holds serve.lock, so no other serve
+    // process owns this socket; a leftover file is from a dead one.
+    let _ = fs::remove_file(&path);
+    let listener = match UnixListener::bind(&path) {
+        Ok(l) => l,
+        Err(e) => {
+            // Non-fatal: Python falls back to the send subprocess.
+            log(&format!(
+                "WARNING: send ipc socket bind failed ({e}); replies use the send subprocess."
+            ));
+            return;
+        }
+    };
+    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    log("send ipc: listening on state/send.sock (replies reuse the serve connection pool).");
+    let send_serial = Arc::new(Mutex::new(()));
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            match conn {
+                Ok(stream) => {
+                    let client = client.clone();
+                    let send_serial = send_serial.clone();
+                    std::thread::spawn(move || {
+                        handle_send_ipc_conn(stream, &client, &send_serial)
+                    });
+                }
+                Err(e) => {
+                    log(&format!("WARNING: send ipc accept failed: {e}"));
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        }
+    });
+}
+
 fn cmd_send(args: &SendArgs) -> i32 {
     let session = match load_session() {
         Ok(Some(s)) => s,
@@ -2745,6 +2940,28 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn send_ipc_request_validation() {
+        let ok = json!({"to": "u@im.wechat", "text": "hi",
+                        "context_token": "CTX", "progress_key": "reply:1:abc"});
+        let r = parse_send_ipc_request(&ok, Some("u@im.wechat")).unwrap();
+        assert_eq!(r.to, "u@im.wechat");
+        assert_eq!(r.context_token.as_deref(), Some("CTX"));
+        assert_eq!(r.progress_key.as_deref(), Some("reply:1:abc"));
+        // Bound-sender gate: wrong recipient and missing bound refuse.
+        assert!(parse_send_ipc_request(&ok, Some("other@im.wechat")).is_err());
+        assert!(parse_send_ipc_request(&ok, None).is_err());
+        // Shape: missing/empty to or text refuse; empty optionals -> None.
+        assert!(parse_send_ipc_request(&json!({"text": "hi"}), Some("u")).is_err());
+        assert!(parse_send_ipc_request(
+            &json!({"to": "u", "text": ""}), Some("u")).is_err());
+        let r = parse_send_ipc_request(
+            &json!({"to": "u", "text": "hi", "context_token": "  "}),
+            Some("u")).unwrap();
+        assert!(r.context_token.is_none() && r.progress_key.is_none());
+    }
 
     #[test]
     fn version_encoding() {

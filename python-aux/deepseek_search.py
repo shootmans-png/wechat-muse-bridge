@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Standby DeepSeek Search/Fetch backup channel.
 
-Default OFF in behaviour: responder calls this only when the operator
+Default OFF in behaviour: responder calls this only when Bruce
 explicitly asks, or Luna's own search is not good enough for the
-task (the operator, 2026-12-08). Same DeepSeek credential as ASR standby
+task (Bruce, 2026-12-08). Same DeepSeek credential as ASR standby
 (Secure Vault custom.deepseek surrogate; raw key never in
 files/argv/logs).
 

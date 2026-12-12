@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""One-line summary of unfinished WeChat task tickets (coordinator and
-main session share this view).
+"""One-line summary of unfinished registry tasks (reconciliation
+checkpoint: responder runs this every wake / before replying).
+Shows stage + executor so stuck stages are visible at a glance.
 
   task_status.py
-  # 任务 3 未完：queued 1（wx-...-a1b2，12 分钟前），running 1（...，心跳 2 分钟前），waiting_approval 1（...，等 the operator 点卡）
+  # 任务 3 未完：queued 1（wx-...-a1b2，12 分钟前），running 1（...，心跳 2 分钟前），waiting_approval 1（...，等 Bruce 点卡）
   # 任务 0 未完
 No network, no secrets in logs.
 """
@@ -45,27 +46,23 @@ def summary(now=None):
              if t.get("status") in task_submit.UNFINISHED]
     if not tasks:
         return "任务 0 未完"
-    groups = {}
+    descs = []
     for task in tasks:
-        groups.setdefault(task.get("status"), []).append(task)
-    parts = []
-    for status in ("queued", "running", "waiting_approval"):
-        items = groups.get(status, [])
-        if not items:
-            continue
-        descs = []
-        for task in items:
-            task_id = task.get("task_id", "?")
-            if status == "queued":
-                ref = _parse_ts(task.get("created_at"))
-                descs.append("%s，%s" % (task_id, _ago(ref, now)))
-            elif status == "running":
-                ref = _parse_ts(task.get("last_heartbeat")) or _parse_ts(task.get("started_at"))
-                descs.append("%s，心跳 %s" % (task_id, _ago(ref, now)))
-            else:
-                descs.append("%s，等 the operator 点卡" % task_id)
-        parts.append("%s %d（%s）" % (status, len(items), "；".join(descs)))
-    return "任务 %d 未完：%s" % (len(tasks), "，".join(parts))
+        stage = task.get("stage") or task.get("status") or "?"
+        stage_at = task.get("stage_at") or {}
+        ref = (_parse_ts(stage_at.get(stage))
+               or _parse_ts(task.get("last_heartbeat"))
+               or _parse_ts(task.get("created_at")))
+        extra = ""
+        if stage == "result_ready" and "reported" not in stage_at:
+            extra = "，未报Bruce"
+        elif stage == "waiting_approval":
+            extra = "，等 Bruce 点卡" + (
+                "" if task.get("approval_notified_at") else "（未通知！）")
+        descs.append("%s[%s/%s，%s%s]" % (
+            task.get("task_id", "?"), task.get("executor") or "?",
+            stage, _ago(ref, now), extra))
+    return "任务 %d 未完：%s" % (len(tasks), "；".join(descs))
 
 
 def main():

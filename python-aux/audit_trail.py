@@ -3,7 +3,7 @@
 
 Every change to the bridge records one append-only JSONL entry:
 who / when / what / why / test result / rollback path, plus the files
-touched and whether the operator approved. Written at change time by the
+touched and whether Bruce approved. Written at change time by the
 changer (agent or human), not reconstructed from memory later.
 File is 0600, appends are flock-ed and fsync-ed; credential-looking
 keys are redacted (see run_log.py). Never record tokens or message
@@ -12,10 +12,10 @@ text here.
 Library:
   from audit_trail import record
   record(who="Luna", what="...", why="...", test="...", rollback="...",
-         files=[...], approved_by="the operator")
+         files=[...], approved_by="Bruce")
 CLI:
   audit_trail.py add --who Luna --what "..." --why "..." \
-      --test "..." --rollback "..." [--files a.py,b.py] [--approved-by the operator]
+      --test "..." --rollback "..." [--files a.py,b.py] [--approved-by Bruce]
   audit_trail.py tail [n]
 Path override: WECHAT_AUDIT_TRAIL env var (tests / dry runs).
 """

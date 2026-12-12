@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Alibaba Qwen3-ASR-Flash transcription for one WeChat voice message.
 
-Default OFF (the operator approved preparation 2026-12-12; live behavior
+Default OFF (Bruce approved preparation 2026-12-12; live behavior
 unchanged until he provides the key and tests). Normal voice path
 still uses WeChat's own transcription; nothing calls this yet.
 
@@ -29,7 +29,7 @@ https://help.aliyun.com/zh/model-studio/qwen-asr-api-reference
   Response: output.choices[0].message.content[0].text, usage.seconds.
 System-context content shape [{"text": ...}] per Alibaba Qwen
 platform speech-recognition best-practice doc (same model/messages).
-No `language` is sent: the operator mixes Chinese and English names, and
+No `language` is sent: Bruce mixes Chinese and English names, and
 the docs say not to pin a language for mixed audio.
 Price (official model page, Beijing): 0.00022 yuan/second.
 """

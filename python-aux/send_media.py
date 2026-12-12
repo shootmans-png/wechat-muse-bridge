@@ -4,7 +4,7 @@
 Usage: send_media.py <message_id> <path> [image|file|video] [caption]
 Prints only SENT or FAIL <short reason>. Never prints any token/key.
 Outbound voice removed 2026-12-08: official client never sends voice,
-server acceptance was not delivery (the operator confirmed not received).
+server acceptance was not delivery (Bruce confirmed not received).
 """
 import base64
 import gzip
@@ -22,6 +22,14 @@ import urllib.request
 import uuid
 
 BASE = os.path.expanduser("~/workspace/wechat-bridge")
+sys.path.insert(0, BASE)
+try:
+    from run_log import log_event_safe as _log
+except Exception:
+    def _log(*a, **k):
+        return None
+_T0 = time.time()
+_LOG_CTX = {"message_id": None, "kind": None}
 TOOLS = os.path.join(BASE, "tools")
 CDN_BASE = "https://novac2c.cdn.weixin.qq.com/c2c"
 MAX_BYTES = 20000000
@@ -36,6 +44,12 @@ BASE_INFO = {"channel_version": "3.0.1/muse-weixin-bridge-rs-0.1.0",
 
 
 def fail(reason):
+    # IDs/kind/reason only -- never filename, caption, or tokens.
+    _log("media_send", "fail",
+         {"message_id": _LOG_CTX["message_id"], "stage": "send",
+          "actor": "responder", "kind": _LOG_CTX["kind"],
+          "reason": str(reason)[:80],
+          "duration_ms": int((time.time() - _T0) * 1000)})
     print(f"FAIL {reason}")
     sys.exit(1)
 
@@ -93,8 +107,10 @@ def main():
         mid = int(sys.argv[1])
     except ValueError:
         fail("bad-message-id")
+    _LOG_CTX["message_id"] = mid
     path = os.path.expanduser(sys.argv[2])
     kind = sys.argv[3] if len(sys.argv) > 3 else detect_kind(path)
+    _LOG_CTX["kind"] = kind
     caption = sys.argv[4] if len(sys.argv) > 4 else ""
     if kind not in MEDIA_TYPE:
         fail("bad-kind")
@@ -152,6 +168,10 @@ def main():
                 capture_output=True, text=True, timeout=180)
             if result.returncode != 0 or "SENT" not in result.stdout:
                 fail("compressed-send-failed")
+        _log("media_send", "ok",
+             {"message_id": mid, "stage": "sent", "actor": "responder",
+              "kind": kind,
+              "duration_ms": int((time.time() - _T0) * 1000)})
         print("SENT")
         return
 
@@ -168,6 +188,9 @@ def main():
             progress = {}
         pkey = f"{mid}:{kind}:{sha}"
         if progress.get(pkey):
+            _log("media_send", "duplicate",
+                 {"message_id": mid, "stage": "send",
+                  "actor": "responder", "kind": kind})
             print("SENT")
             return
 
@@ -260,6 +283,9 @@ def main():
             f.flush()
             os.fsync(f.fileno())
         os.chmod(progress_path, 0o600)
+    _log("media_send", "ok",
+         {"message_id": mid, "stage": "sent", "actor": "responder",
+          "kind": kind, "duration_ms": int((time.time() - _T0) * 1000)})
     print("SENT")
 
 

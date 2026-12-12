@@ -25,9 +25,30 @@ Send idempotency design (step 6):
   Rust (state/send_progress.json) instead of resending accepted
   chunks; a different text gets a different key and starts fresh.
 """
-import fcntl, hashlib, json, os, subprocess
+import fcntl, hashlib, json, os, socket, subprocess
+from types import SimpleNamespace
 from contextlib import contextmanager
-BASE = os.path.expanduser("~/workspace/wechat-bridge")
+BASE = os.environ.get("WECHAT_BRIDGE_BASE") or os.path.expanduser(
+    "~/workspace/wechat-bridge")
+
+def check_lease_fence():
+    """P0-4 fencing: True if this process may send. A stale presented
+    WECHAT_RESPONDER_TOKEN (a newer responder generation holds a
+    fresh lease) is refused; no token / no lease is allowed (phased
+    enforcement until responder restart acquires a lease)."""
+    token = os.environ.get("WECHAT_RESPONDER_TOKEN")
+    if not token:
+        return True
+    try:
+        import sys as _sys
+        _sys.path.insert(0, BASE)
+        _sys.path.insert(0, os.path.expanduser("~/workspace/wechat-bridge"))
+        import responder_lease
+        rc, _payload = responder_lease.check(token)
+        return rc == 0
+    except Exception:
+        return True  # lease machinery must not break live sends
+
 
 def bound_sender():
     try:
@@ -36,16 +57,53 @@ def bound_sender():
     except Exception:
         return None
 
+def _lines_reverse(path, tail_bytes=262144):
+    """Yield lines newest-first, reading only the file tail first.
+
+    The record/duplicate being looked up is almost always recent,
+    so the common case reads <=256 KB instead of the whole
+    ever-growing jsonl; a miss still scans everything (correctness
+    unchanged). The partial first line of the tail chunk is
+    yielded with the head part, never truncated-parsed.
+    """
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        if size <= tail_bytes:
+            yield from reversed(f.read().decode(
+                "utf-8", "replace").splitlines())
+            return
+        f.seek(size - tail_bytes)
+        tail = f.read().decode("utf-8", "replace").splitlines()
+        # tail[0] may be a partial line; it belongs to the head scan.
+        yield from reversed(tail[1:])
+        f.seek(0)
+        head = f.read(size - tail_bytes).decode(
+            "utf-8", "replace").splitlines()
+        # head[-1] + tail[0] is one whole line split by the seek.
+        if head and tail:
+            head[-1] = head[-1] + tail[0]
+        yield from reversed(head)
+
+
 def find_record(mid):
+    # Reverse scan + substring prefilter (deep-opt 2026-12-12): the
+    # record being replied to is almost always the newest line, so
+    # scanning from the end with a cheap `str(mid) in line` gate
+    # before json.loads turns a full-file parse (~13 ms at 631
+    # records, growing forever) into ~1 line. Exact id is still
+    # verified after parsing, so an id appearing inside another
+    # message's text cannot false-match.
+    needle = str(mid)
     try:
-        with open(f"{BASE}/inbox.jsonl", encoding="utf-8") as f:
-            for line in f:
-                try:
-                    r = json.loads(line)
-                except Exception:
-                    continue
-                if (r.get("message") or {}).get("message_id") == mid:
-                    return r
+        for line in _lines_reverse(f"{BASE}/inbox.jsonl"):
+            if needle not in line:
+                continue
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            if (r.get("message") or {}).get("message_id") == mid:
+                return r
     except FileNotFoundError:
         pass
     return None
@@ -84,17 +142,21 @@ def already_sent(mid, reply_text):
     "not sent" (the send itself is still gated elsewhere).
     """
     target = reply_text.strip()
+    needle = str(mid)
     for name in ("replied.jsonl", "mirror-queue.jsonl"):
         try:
-            with open(f"{BASE}/{name}", encoding="utf-8") as f:
-                for line in f:
-                    try:
-                        r = json.loads(line)
-                    except Exception:
-                        continue
-                    if (r.get("message_id") == mid
-                            and (r.get("reply_text") or "").strip() == target):
-                        return True
+            # Reverse (duplicates are recent) + substring
+            # prefilter so a miss parses ~0 lines, not all.
+            for line in _lines_reverse(f"{BASE}/{name}"):
+                if needle not in line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    continue
+                if (r.get("message_id") == mid
+                        and (r.get("reply_text") or "").strip() == target):
+                    return True
         except FileNotFoundError:
             continue
     return False
@@ -119,20 +181,98 @@ def send_lock():
         finally:
             os.close(fd)
 
-def run_rust_send(to, reply_text, context_token, key):
-    """Run the Rust `send` with a chunk-resume progress key.
+def _send_via_ipc(to, reply_text, context_token, key):
+    """Try the serve process's send IPC (state/send.sock).
 
-    Compatibility: a not-yet-rebuilt Rust binary rejects the unknown
-    --progress-key flag at argument parsing, before any network send.
-    Only in that exact case (clap "unexpected argument") retry once
-    without the key, so deploying the Python side before the Rust
-    rebuild+restart cannot break live replies. Any other failure is
-    returned as-is; a possibly-sent message is never retried here.
-    The context token goes via stdin, never argv (M1).
+    Returns a result namespace (returncode/stdout/stderr/transport)
+    when the request was handed to serve, or None when connecting
+    failed BEFORE any request bytes were written -- only then may
+    the caller fall back to the `send` subprocess, because nothing
+    was sent. Once the request is written, any failure (timeout,
+    closed without reply, explicit error) is returned as a FAIL
+    result and NEVER falls back: the reply may already have been
+    accepted, and resending would duplicate it. (Same ambiguity
+    window as a subprocess timeout today; progress_key chunk-resume
+    + exact-duplicate check bound the retry risk.)
+    Kill switch: WECHAT_SEND_IPC=0 forces the subprocess path.
     """
+    if os.environ.get("WECHAT_SEND_IPC") == "0":
+        return None
+    sock_path = os.path.join(BASE, "state", "send.sock")
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(5)
+        try:
+            sock.connect(sock_path)
+        except OSError:
+            return None  # no listener (old serve / stale socket)
+        payload = json.dumps(
+            {"to": to, "text": reply_text,
+             "context_token": context_token or "",
+             "progress_key": key}).encode("utf-8") + b"\n"
+        try:
+            sock.sendall(payload)
+        except OSError as e:
+            # Bytes may have partially landed; treat as ambiguous.
+            return SimpleNamespace(
+                returncode=1, transport="ipc",
+                stdout="", stderr=f"send ipc write failed (ambiguous, "
+                                  f"not retried): {type(e).__name__}")
+        sock.settimeout(120)
+        buf = b""
+        try:
+            while b"\n" not in buf and len(buf) <= 65536:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+        except OSError as e:
+            return SimpleNamespace(
+                returncode=1, transport="ipc", stdout="",
+                stderr=f"send ipc no reply (ambiguous, not retried): "
+                       f"{type(e).__name__}")
+        try:
+            resp = json.loads(buf.split(b"\n")[0].decode("utf-8"))
+        except Exception:
+            return SimpleNamespace(
+                returncode=1, transport="ipc", stdout="",
+                stderr="send ipc bad reply (ambiguous, not retried)")
+        if resp.get("ok"):
+            return SimpleNamespace(returncode=0, transport="ipc",
+                                   stdout="sendMessage OK (ipc)",
+                                   stderr="")
+        return SimpleNamespace(
+            returncode=1, transport="ipc", stdout="",
+            stderr="send ipc failed: %s" % str(resp.get("error"))[:300])
+    finally:
+        sock.close()
+
+
+def run_rust_send(to, reply_text, context_token, key):
+    """Send one reply, reusing the serve connection pool when possible.
+
+    Primary path (2026-12-12, Bruce approved): send IPC to the
+    long-running `serve` process (state/send.sock), which sends via
+    its pooled HTTP client -- no new process/TLS connection per
+    reply. Fallback: the one-shot Rust `send` subprocess, used only
+    when the IPC connect fails before any bytes are written (serve
+    not yet restarted onto IPC code, socket stale, or
+    WECHAT_SEND_IPC=0), so the fallback can never double-send.
+    Result carries .transport ("ipc" | "subprocess") for run_log.
+
+    Subprocess compatibility: a not-yet-rebuilt Rust binary rejects
+    the unknown --progress-key flag at argument parsing, before any
+    network send. Only in that exact case (clap "unexpected
+    argument") retry once without the key. Any other failure is
+    returned as-is; a possibly-sent message is never retried here.
+    The context token goes via IPC payload / stdin, never argv (M1).
+    """
+    ipc = _send_via_ipc(to, reply_text, context_token, key)
+    if ipc is not None:
+        return ipc
     env = dict(os.environ)
     env["WECHAT_BRIDGE_DIR"] = BASE
-    binary = os.path.expanduser(
+    binary = os.environ.get("WECHAT_BRIDGE_RS_BIN") or os.path.expanduser(
         "~/workspace/wechat-bridge-rs/target/release/wechat-bridge-rs")
     base_cmd = [binary, "send", "--to", to, "--text", reply_text,
                 "--context-token-stdin"]
@@ -145,6 +285,7 @@ def run_rust_send(to, reply_text, context_token, key):
         res = subprocess.run(base_cmd, input=context_token,
                              capture_output=True, text=True, env=env,
                              timeout=120)
+    res.transport = "subprocess"
     return res
 
 def append_jsonl_fsync(path, record):

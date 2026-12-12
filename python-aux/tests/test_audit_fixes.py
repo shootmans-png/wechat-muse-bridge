@@ -134,8 +134,7 @@ check("send keeps token off argv", "fake-context-token" not in args)
 check("send delivers token on stdin",
       open(os.path.join(stub_dir, "stdin.txt")).read()
       == "fake-context-token")
-for name in ("replied.jsonl", "mirror-queue.jsonl",
-             "mirror-direct.jsonl", "mirror-direct.log"):
+for name in ("replied.jsonl", "mirror-queue.jsonl"):
     check("send output %s is 0600" % name,
           mode(os.path.join(bridge, name)) == 0o600)
 r = run(home, ["python3", os.path.join(bridge, "responder_send.py"),
@@ -176,13 +175,15 @@ home, bridge = fake_home(["self_heal.py"])
 required = ["responder_watch.sh", "supervisor_watch.sh",
             "responder_check.py", "responder_send.py",
             "followup_send.py", "send_media.py", "media_download.py",
-            "mirror_queue.py", "pending.py", "typing_keepalive.py",
+            "mirror_queue.py", "typing_keepalive.py",
             "typing_indicator.py", "status.py", "archive_records.py",
             "latency_stats.py", "bridge_common.py", "deepseek_asr.py",
             "deepseek_search.py", "回复员岗位职责.md", "serve.log",
             "supervisor.log", "task_submit.py", "task_poll.py",
-            "task_status.py", "qwen_asr.py",
-            "SESSION-RESPAWN.md"]
+            "task_status.py", "qwen_asr.py", "task_advance.py",
+            "approval_notify.py", "responder_lease.py", "run_log.py",
+            "responder_heartbeat.py",
+            "audit_trail.py", "SESSION-RESPAWN.md"]
 for name in required:
     open(os.path.join(bridge, name), "w").close()
 os.makedirs(os.path.join(bridge, "tools"), exist_ok=True)
@@ -389,9 +390,9 @@ except ValueError:
     check("audit_trail rejects missing test", True)
 rec = audit_trail.record("Luna", "did x", "because y", "tests pass",
                          "git revert", files=["a.py"],
-                         approved_by="the operator", path=path)
+                         approved_by="Bruce", path=path)
 check("audit_trail record fields",
-      rec["who"] == "Luna" and rec["approved_by"] == "the operator"
+      rec["who"] == "Luna" and rec["approved_by"] == "Bruce"
       and rec["files"] == ["a.py"] and mode(path) == 0o600, rec)
 env = dict(os.environ, WECHAT_AUDIT_TRAIL=path)
 r = subprocess.run(["python3", os.path.join(BASE, "audit_trail.py"),
